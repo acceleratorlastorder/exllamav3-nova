@@ -18,6 +18,9 @@ ROUTING_CACHE_ROWS = 128
 _nova_router = os.environ.get("EXL3_NOVA_ROUTER") == "1"
 _nova_prefill_gate = os.environ.get("EXL3_NOVA_PREFILL_GATE") == "1"
 _flash_route = os.environ.get("EXL3_NOVA_FLASH_ROUTE") == "1"
+# The v1.7.6 wheel and the new sources share a version. Only the new
+# binding declares the ninth named argument. Missing docs use the fallback.
+_native_logit_bias = "bias_on_logits" in (ext.routing_ds3_group.__doc__ or "")
 
 # Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
 # instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
@@ -229,17 +232,16 @@ def _use_nova_prefill_gate(bsz, cfg, y, params):
 
 
 # TODO: Optimize top_k groups (for DS3)
-def routing_ds3(bsz, cfg, y, params):
+def routing_ds3(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
     with hundreds of experts the selection margins sit below fp16 resolution), group scores
-    from each group's two best biased scores, the topk_group best groups eligible, top-K over
-    those, weights from the unbiased scores. Single rows project with the fixed-order fp32
-    GEMV, which Nova can also use on short verification batches. Other row counts use
-    an fp32 matmul, optionally using half inputs with fp32 accumulation for bulk prefill.
-    Selection and weights run in one kernel
-    (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
+    from each group's two best biased keys (score-space or logit-space), the topk_group best
+    groups eligible, top-K over those, weights from the unbiased scores. Single rows project
+    with the fixed-order fp32 GEMV, other row counts with an fp32 matmul; selection and
+    weights run in one kernel (routing_ds3_group). The torch composition stays for the
+    all-experts calibration pass."""
     if params.get("activate_all_experts"):
-        return _routing_ds3_torch(bsz, cfg, y, params)
+        return _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits = bias_on_logits)
     E = cfg.num_experts
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
@@ -277,31 +279,48 @@ def routing_ds3(bsz, cfg, y, params):
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
         logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor_f32)
         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
-    return _ds3_group(cfg, logits, selected_experts, routing_weights)
+    return _ds3_group(cfg, logits, selected_experts, routing_weights, bias_on_logits)
 
 
-def _ds3_group(cfg, logits, selected_experts, routing_weights):
-    ext.routing_ds3_group(
+def _ds3_group(cfg, logits, selected_experts, routing_weights, bias_on_logits = False):
+    if bias_on_logits and not _native_logit_bias:
+        # Preserve the projection above so all short batches follow the same
+        # FP32 reduction. Bias changes the selection keys only.
+        return _ds3_selection_torch(cfg, logits, False, True)
+    args = (
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
     )
+    if bias_on_logits:
+        ext.routing_ds3_group(*args, True)
+    else:
+        ext.routing_ds3_group(*args)
     return selected_experts, routing_weights
 
 
-def _routing_ds3_torch(bsz, cfg, y, params):
+def routing_ds3_logit(bsz, cfg, y, params):
+    """DS3 sigmoid routing with selection bias in logit space (NemoChonk Flash): top-K
+    selects on logits + bias while mixing weights use unbiased sigmoid(logits)."""
+    return routing_ds3(bsz, cfg, y, params, bias_on_logits = True)
+
+
+def _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Torch composition of the group-limited DS3 router (the all-experts calibration pass,
     and the reference the kernel is tested against)"""
     activate_all_experts = params.get("activate_all_experts")
     router_logits = torch.matmul(y.float(), cfg.gate_tensor.float())
+    return _ds3_selection_torch(cfg, router_logits, activate_all_experts, bias_on_logits)
 
+
+def _ds3_selection_torch(cfg, router_logits, activate_all_experts, bias_on_logits):
     scores = router_logits.sigmoid()
-    scores_for_choice = scores.view(-1, cfg.num_experts)
+    scores_for_choice = (router_logits if bias_on_logits else scores).view(-1, cfg.num_experts)
     if cfg.e_score_correction_bias is not None:
         scores_for_choice = scores_for_choice + cfg.e_score_correction_bias.unsqueeze(0)
 
     group_scores = (
         scores_for_choice.view(-1, cfg.n_group, cfg.num_experts // cfg.n_group)
-        .topk(2, dim = -1)[0]
+        .topk(min(2, cfg.num_experts // cfg.n_group), dim = -1)[0]
         .sum(dim = -1)
     )
     group_idx = torch.topk(group_scores, k = cfg.topk_group, dim = -1, sorted = False)[1]
@@ -375,9 +394,8 @@ def routing_dots(bsz, cfg, y, params):
         activate_all_experts = params.get("activate_all_experts")
         if activate_all_experts:
             router_logits = torch.matmul(y, cfg.gate_tensor)
-            routing_weights = router_logits.sigmoid().float()
-            if cfg.e_score_correction_bias is not None:
-                routing_weights = routing_weights + cfg.e_score_correction_bias.unsqueeze(0).float()
+            # e_score_correction_bias is selection-only; mixing weights use unbiased sigmoid(logits)
+            routing_weights = router_logits.float().sigmoid()
             factor = cfg.routed_scaling_factor / (routing_weights.sum(dim = -1, keepdim = True) + 1e-20)
             routing_weights = (routing_weights * factor).half()
             selected_experts = (
