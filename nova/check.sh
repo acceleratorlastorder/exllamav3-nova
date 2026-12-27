@@ -9,6 +9,7 @@ export PYTHONDONTWRITEBYTECODE=1
 "$python" nova/checks/guard_tests.py .
 "$python" nova/checks/check_streamed.py
 "$python" nova/checks/rows_stress.py
+"$python" nova/checks/check_conv.py
 "$python" nova/checks/check_residual.py --no-timing
 nvcc="${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}"
 if [[ ! -x "$nvcc" ]]; then nvcc=$(command -v nvcc); fi

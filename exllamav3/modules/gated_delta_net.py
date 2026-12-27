@@ -33,6 +33,8 @@ _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
 # Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
 # on large chunks (e.g. 32k -> 8x4k); 0 disables
 _nemo_gdp = os.environ.get("EXL3_NEMO_GDP") == "1"
+_nova_conv = (_nemo_gdp and _conv_token_major and os.environ.get("EXL3_NEMO_PACK") == "1"
+              and os.environ.get("EXL3_NOVA_PREFILL") == "1")
 _gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
@@ -1636,6 +1638,7 @@ class GatedDeltaNet(Module):
     ) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
         conv_token_major = False
+        qkv_tuple = None
 
         # Torch path. A speculative pass writes its scan inputs (conv output, beta, g) into the
         # cache's staging buffers for the rewind's replay; the gates are produced there directly,
@@ -1674,16 +1677,27 @@ class GatedDeltaNet(Module):
         elif self.q_proj is not None:
             P = self.num_householder
             H = self.num_v_heads
-            qkv = torch.cat((
+            projections = (
                 self.q_proj.forward(x, params, out_dtype = _proj_dtype),
                 self.k_proj.forward(x, params, out_dtype = _proj_dtype),
                 self.v_proj.forward(x, params, out_dtype = _proj_dtype),
-            ), dim = -1)
+            )
+            if (_nova_conv and P == 3 and bsz == 1 and 256 < seqlen <= 4096
+                    and type(self.config).__name__ == "NemoChonkConfig"
+                    and H == self.num_k_heads == 24 and self.k_head_dim == 128 and self.v_head_dim == 64
+                    and not (self.kda or save_history or scan_history or spec_step)
+                    and self.conv1d_bias is None):
+                from .nova_conv import try_conv
+                qkv_tuple = try_conv(projections, self.conv1d_weight_flat, conv_state, recurrent_slots)
+            qkv = torch.cat(projections, dim = -1) if qkv_tuple is None else None
+            del projections
             z = self.z_proj.forward(x, params).view(bsz, seqlen, H, self.v_head_dim)
             b = self.b_proj.forward(x, params)
             a = self.a_proj.forward(x, params)
 
-            if _conv_token_major and bsz * seqlen > 32:
+            if qkv_tuple is not None:
+                mixed_qkv = None
+            elif _conv_token_major and bsz * seqlen > 32:
                 mixed_qkv, conv_token_major = qkv, True
             else:
                 mixed_qkv = qkv.transpose(1, 2).to(torch.bfloat16).contiguous()
@@ -1774,20 +1788,20 @@ class GatedDeltaNet(Module):
             )
 
         # Convolution
-        mixed_qkv = causal_conv1d_update(
-            mixed_qkv = mixed_qkv,
-            conv_state = conv_state,
-            recurrent_slots = recurrent_slots,
-            conv1d_weight = self.conv1d_weight_flat,
-            conv1d_bias = self.conv1d_bias,
-            history = save_history,
-            params = params,
-            token_major = conv_token_major,
-            incremental = bool(spec_step),
-        )
-        qkv_tuple = None
-        compact_gdp = False
-        if self.num_householder > 1:
+        compact_gdp = qkv_tuple is not None
+        if not compact_gdp:
+            mixed_qkv = causal_conv1d_update(
+                mixed_qkv = mixed_qkv,
+                conv_state = conv_state,
+                recurrent_slots = recurrent_slots,
+                conv1d_weight = self.conv1d_weight_flat,
+                conv1d_bias = self.conv1d_bias,
+                history = save_history,
+                params = params,
+                token_major = conv_token_major,
+                incremental = bool(spec_step),
+            )
+        if self.num_householder > 1 and not compact_gdp:
             P = self.num_householder
             T_exp = seqlen * P
             if not save_history and T_exp >= self.num_v_heads and not self.kda:
