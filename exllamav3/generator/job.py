@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -17,6 +18,9 @@ from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
+
+
+_nova_mtp_boundary = os.environ.get("EXL3_NOVA_MTP_BOUNDARY") == "1"
 
 
 class NonFiniteLogits(RuntimeError):
@@ -1565,6 +1569,19 @@ class Job:
             if self.generator.recurrent_cache is not None:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
+                # For a prompt of page_count * PAGE_SIZE + 1 tokens, MTP must
+                # rerun the last page to seed the hidden-state carry. Also stash
+                # the previous page so an identical prompt can resume there.
+                # The next call still stashes the final page for longer prompts.
+                if (_nova_mtp_boundary and getattr(self.generator, "_nova_copy", False)
+                        and self.generator.mtp_draft and self.generator.pipeline is None
+                        and not self.embeddings and self.time_first_token is None
+                        and len(self.sequences) == 1 and len(seq.input_ids) == seqlen + 1
+                        and seqlen == last_page_b and seq.max_cached_pages is not None
+                        and seq.max_cached_pages * PAGE_SIZE == last_page_b - PAGE_SIZE
+                        and prefill_start < last_page_b - PAGE_SIZE
+                        and not torch.are_deterministic_algorithms_enabled()):
+                    last_page_b -= PAGE_SIZE
                 if prefill_start < last_page_b <= prefill_end:
                     prefill_end = last_page_b
                     recurrent_last_page = True

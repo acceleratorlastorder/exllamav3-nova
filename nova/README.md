@@ -67,3 +67,9 @@ python3 nova/bench.py --url "$API_BASE" --model "$MODEL_ID" --tokenizer "$TOKENI
 ```
 
 The script uses `requests` and `tokenizers`. It warms up once, generates deterministic synthetic code and checks the token count against server usage. Each pair has a new cache salt. The fresh request must have zero cached tokens. The second request repeats the exact input and reports how many tokens were available for reuse. Reported times run from submission to first nonempty text or reasoning event. Only aggregate counts and timings go to standard output. Repeat with the same settings and the chosen experimental flag toggled, reversing run order for a second pass. These timings include frontend latency and differ from engine-only prefill measurements.
+
+## Optional MTP checkpoint experiment
+
+For a text prompt exactly one token past a page boundary, the last page has to run again to recover the hidden state for MTP. The final recurrent checkpoint is one page too late for an exact replay. Set `EXL3_NOVA_MTP_BOUNDARY=1` to also save a checkpoint on the preceding page when one exists. This keeps the final page available to longer follow-ups.
+
+This is off by default. It only applies to the single-sequence Nova 4/15 MTP path with recurrent caching. It uses the existing salted page keys and never copies a partial page. It can add one prefill pass and consume an extra checkpoint. An isolated short prompt can take longer. Test the tradeoff with `nova/bench.py --sizes 512 513 514 4097 32769` and the required local arguments above.
