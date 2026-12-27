@@ -2270,10 +2270,10 @@ class MoeCpuHost:
                       precomputed_counts = None, defer_compute = True):
         """
         Two-phase prefill helper. When `defer_compute=True` and streamed experts exist,
-        launches the CPU tail (if any) plus the first `num_wslots` batches of async H2D DMA +
-        unswizzle on copy_stream and returns `(None, state)` immediately so the caller's
-        GPU-resident experts overlap the initial H2D latency. Call `finish_prefill(state)`
-        after GPU-resident work completes to consume all streamed batches and collect tail.
+        launch the CPU tail and prepare the first window of async weight transfers.
+        Nova may defer the transfers until the resident wave tables have been uploaded.
+        Call `finish_prefill(state)` after GPU-resident work to consume all streamed batches
+        and collect the tail. It also starts any transfers still pending.
         """
         spec = self.specs[layer_idx]
         rows = y.shape[0]
@@ -2308,7 +2308,10 @@ class MoeCpuHost:
 
             state = self._prepare_prefill_streamed(
                 layer_idx, y, selected_experts, routing_weights, spec, streamed, st,
-                counts_h, flat, shifted, neg, total_cpu - n_str)
+                counts_h, flat, shifted, neg, total_cpu - n_str,
+                defer_dma = (defer_compute and precomputed_counts is not None
+                             and rows >= 16384 and st.get("nova_prefill", False)
+                             and not torch.are_deterministic_algorithms_enabled()))
             if not defer_compute:
                 return self.finish_prefill(state), None
             return None, state
@@ -2391,7 +2394,8 @@ class MoeCpuHost:
         return fixed, max(per_expert, batched)
 
     def _prepare_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
-                                  streamed, st, counts_h, flat, shifted, neg, tail_assign):
+                                  streamed, st, counts_h, flat, shifted, neg, tail_assign,
+                                  defer_dma = False):
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
@@ -2462,25 +2466,30 @@ class MoeCpuHost:
         batches = [ordered_streamed[i0 : i0 + per_slot]
                    for i0 in range(0, len(ordered_streamed), per_slot)]
 
-        # Prefetch up to `num_wslots` initial batches onto copy_stream immediately so H2D DMA
-        # overlaps the caller's GPU-resident expert compute
-        prefetched_ws = []
-        n_prefetch = min(len(batches), self.num_wslots)
-        for bi in range(n_prefetch):
-            ws = self._enqueue_stream_batch_dma(
-                layer_idx, batches[bi], st, spec, y.device, blocks, pinned_chunks,
-                exp_b, gb, ub, pd, layout, restore, abort)
-            prefetched_ws.append(ws)
-
-        return dict(
+        state = dict(
             layer_idx = layer_idx, y = y, spec = spec, st = st, counts_h = counts_h,
             token_sorted = token_sorted, weight_sorted = weight_sorted, offs = offs,
             tail_jobs = tail_jobs, tidx = tidx, out_t = out_t, rtmp = rtmp,
             aux = aux, pd = pd, gb = gb, ub = ub, db = db, exp_b = exp_b,
             gated = gated, abort = abort, blocks = blocks, pinned_chunks = pinned_chunks,
             layout = layout, restore = restore, fused_t = fused_t,
-            batches = batches, prefetched_ws = prefetched_ws, next_enqueue = n_prefetch,
+            batches = batches, prefetched_ws = [], next_enqueue = 0,
         )
+        if not defer_dma:
+            self.start_prefill_dma(state)
+        return state
+
+    def start_prefill_dma(self, state):
+        """Fill the initial weight window once, honoring the existing slot events."""
+        if state["next_enqueue"]:
+            return
+        for batch in state["batches"][:self.num_wslots]:
+            ws = self._enqueue_stream_batch_dma(
+                state["layer_idx"], batch, state["st"], state["spec"], state["y"].device,
+                state["blocks"], state["pinned_chunks"], state["exp_b"], state["gb"], state["ub"],
+                state["pd"], state["layout"], state["restore"], state["abort"])
+            state["prefetched_ws"].append(ws)
+            state["next_enqueue"] += 1
 
     def finish_prefill(self, state, out_ext = None):
         """Phase 2 of overlapped streamed prefill. When `out_ext` ((rows + 1, h) fp32) is
@@ -2510,13 +2519,15 @@ class MoeCpuHost:
         restore = state["restore"]
         fused_t = state["fused_t"]
         batches = state["batches"]
-        ws_queue = state["prefetched_ws"]
-        next_enq = state["next_enqueue"]
 
         rows = y.shape[0]
         h = y.shape[1]
 
         with torch.cuda.device(y.device):
+            # The caller may have had no wave of resident experts to run.
+            self.start_prefill_dma(state)
+            ws_queue = state["prefetched_ws"]
+            next_enq = state["next_enqueue"]
             # Reuse caller's fhs_ext when provided (eliminates duplicate out_ext + out-of-place add);
             # otherwise allocate only now (after GPU-resident scratch has been freed)
             if (

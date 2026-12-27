@@ -1841,6 +1841,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     for c in expert_count_list:
                         starts_list.append(starts_list[-1] + c)
                     layer_meta = recon.pack_groups_meta(groups, starts_list, expert_count_list)
+                    # Issue bulk transfers after the small routing tables. Otherwise the
+                    # current stream can idle behind a whole batch on the H2D copy engine.
+                    if (isinstance(cpu_pending, tuple) and cpu_pending[0] == "streamed_prefill"
+                            and not cpu_pending[1]["next_enqueue"]):
+                        self.cpu_host.start_prefill_dma(cpu_pending[1])
+                        if not getattr(self.cpu_host, "_nova_dma_seen", False):
+                            print("Nova SM86 active | routing tables before expert transfers", flush=True)
+                            self.cpu_host._nova_dma_seen = True
                     batched = set()
                     off = 0
                     for wi, (w_groups, w_slots) in enumerate(group_waves):

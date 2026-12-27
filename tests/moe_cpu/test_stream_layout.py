@@ -174,3 +174,31 @@ def test_late_packed_layer_and_native_followup(harness, measured):
     h.prefill_worst_case_parts(2, 2, "cpu", 2)
     x.run(h, 2)
     assert not any(item[0] in ("alloc", "inverse") for item in x.log[before:])
+
+
+@pytest.mark.parametrize("before_finish", [False, True])
+@pytest.mark.parametrize("K", [1, 2])
+@pytest.mark.parametrize("experts", [1, 5])
+def test_deferred_prefetch_starts_once(harness, before_finish, K, experts):
+    # Cover a partial first window and wrapping around the two-slot ring twice.
+    spec = harness.spec(K)
+    spec["num_experts"] = experts
+    h = harness.host([spec])
+    h.batch_experts = 1
+    h.layer_blocks[0] = [(0, e * spec["expert_bytes"]) for e in range(experts)]
+    h.aux[0] = {k: [None] * experts for k in h.aux[0]}
+    y = torch.ones((experts, 16), dtype = torch.half)
+    sel = torch.arange(experts).reshape(-1, 1)
+    st = h._ensure_stream_state("cpu")
+    state = h._prepare_prefill_streamed(
+        0, y, sel, torch.ones((experts, 1)), spec, list(range(experts)), st,
+        [1] * experts, sel.flatten(), sel.flatten() + 1, 0, 0, defer_dma = True)
+    assert h.wseq == 0 and not state["prefetched_ws"]
+    if before_finish:
+        h.start_prefill_dma(state)
+        assert h.wseq == min(experts, h.num_wslots)
+        assert state["prefetched_ws"] == list(range(h.wseq))
+    out = h.finish_prefill(state)
+    assert h.wseq == experts
+    assert state["prefetched_ws"] == [e % h.num_wslots for e in range(experts)]
+    assert torch.equal(out, torch.ones_like(out))
