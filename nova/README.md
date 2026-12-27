@@ -4,7 +4,7 @@ Nova is a source fork of [ExLlamaV3 v1.7.6](https://github.com/turboderp-org/exl
 
 [Measured results and roadmap](ROADMAP.md) · [Original license](../LICENSE)
 
-The local release tag is `nova-v1.7.6.1`. Python retains the upstream version so that the matching 1.7.6 native extension can load. Use `git describe --tags --always` to identify the Nova revision.
+The local release tag is `nova-v1.7.6.2`. Python retains the upstream version so that the matching 1.7.6 native extension can load. Use `git describe --tags --always` to identify the Nova revision.
 
 ## Build and test
 
@@ -17,7 +17,7 @@ bash nova/build.sh
 bash nova/check.sh
 ```
 
-The build writes shared libraries into the ignored directory `exllamav3/_nova`. Build on the target machine and keep the checkout first on the Python import path. The checks cover the prompt-copy gate, streamed accumulation, residual normalization, selection order and sparse attention unions. They require an idle SM86 GPU. Compiled binaries, weights and cache files are not distributed here.
+The build writes shared libraries into the ignored directory `exllamav3/_nova`. Build on the target machine and keep the checkout first on the Python import path. The checks cover the prompt-copy gate, streamed accumulation, residual normalization, selection order, sparse attention unions and bitwise GDP convolution and state comparisons. They require an idle SM86 GPU. Compiled binaries, weights and cache files are not distributed here.
 
 ## Runtime
 
@@ -51,9 +51,25 @@ python3 exllamav3/generator/nova_draft.py off
 
 The switch is read once for each newly queued text request. It persists in the user's XDG configuration directory. Each job starts with a cap of four serial MTP tokens. Every eight rounds the controller uses acceptance and measured cost per output token to adjust the cap between one and twelve. The 15-token copy path is independent. Benefits vary by task. The stock four-token limit remains the recommended starting point.
 
-## Short prefill experiment
+## Prefill on the RTX 3090
 
-Use `EXL3_NOVA_PREFILL=1` to test the measured expert-streaming crossover. It is off by default. The setting only applies to the main NemoChonk component with a pinned CPU expert arena on SM86. A manually configured `EXL3_MOE_STREAM_T` takes precedence. The scheduler keeps the bandwidth probe and caps its result at 4 for 32–64 rows, 6 for 65–128 rows and 8 for 129–4096 rows. Other sizes keep the original policy. Row counts refer to individual prefill passes, which can include a 255-row final pass. Moving an expert between CPU and GPU can change rounding. Deterministic PyTorch runs retain the original policy.
+The [32K measurements](ROADMAP.md#fresh-32k-prefill) used the following settings before starting the inference process.
+
+```bash
+source nova/sm86.env
+export EXL3_NOVA_PREFILL=1
+export EXL3_MOE_CPU_SLOTS=8
+```
+
+Both overrides are optional. To return to the earlier Nova defaults, unset both variables before restarting. Keep the weight transfer ring at four slots. The separate CPU job queue holds 64 rows per slot by default. Eight slots allow up to 512 rows to be submitted before the host must collect the oldest result. This consumes extra pinned host memory.
+
+With `EXL3_NOVA_PREFILL=1`, the following paths are available.
+
+* On SM86, the NemoChonk Gated DeltaProduct (GDP) path reads the three FP16 projections directly. A Triton kernel performs the four-tap convolution, SiLU, BF16 rounding, normalization of queries and keys, and output placement. A separate launch updates the selected convolution ring after readers have finished. It needs the compact GDP and packing options in the environment file, one sequence, 24 heads, three updates per token and a chunk of 288–4096 rows divisible by 32. Other shapes and speculative history use the existing implementation.
+* In the pinned expert path, passes with at least 16384 rows can upload the resident experts' routing tables before starting bulk transfers of streamed expert weights. This leaves the GPU free to execute resident expert work during the transfers.
+* The short-pass scheduler keeps the bandwidth probe and caps its threshold at 4 for 32–64 rows, 6 for 65–128 rows and 8 for 129–4096 rows. Other sizes keep the original threshold. A 32K prompt can include a 255-row final pass. Moving an expert between CPU and GPU can change rounding.
+
+A manually configured `EXL3_MOE_STREAM_T` disables both expert scheduling changes. The new kernel and scheduling paths are skipped in PyTorch deterministic mode. The CPU queue length is independent of these checks.
 
 ## Optional CUDA routing experiment
 
@@ -71,6 +87,8 @@ python3 nova/bench.py --url "$API_BASE" --model "$MODEL_ID" --tokenizer "$TOKENI
 ```
 
 The script uses `requests` and `tokenizers`. It warms up once, generates deterministic synthetic code and checks the token count against server usage. Each pair has a new cache salt. The fresh request must have zero cached tokens. The second request repeats the exact input and reports how many tokens were available for reuse. Reported times run from submission to first nonempty text or reasoning event. Only aggregate counts and timings go to standard output. Repeat with the same settings and the chosen experimental flag toggled, reversing run order for a second pass. These timings include frontend latency and differ from engine-only prefill measurements.
+
+For engine prefill throughput, add `--engine-rate` and use `--sizes 32768`. The additional `fresh_prefill_tps` column is the median of TabbyAPI's `prompt_tokens_per_sec` on fresh requests. The script rejects missing or invalid rates and cache hits on these requests. The synthetic prompt is a convenient local check. The code and review comparison in the roadmap used a separate set of six prompts.
 
 ## Optional MTP checkpoint experiment
 

@@ -2,15 +2,42 @@
 
 [Build, test and runtime guide](README.md)
 
-The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags `nova-v1.7.6-sm86` and `nova-v1.7.6-adaptive` mark the original SM86 port and the optional draft controller. The release tag `nova-v1.7.6.1` adds the experiments below. They are all off by default, including after sourcing `nova/sm86.env`.
+The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags `nova-v1.7.6-sm86` and `nova-v1.7.6-adaptive` mark the original SM86 port and the optional draft controller. The experiments introduced at `nova-v1.7.6.1` include short-pass scheduling, multi-token routing and an MTP cache boundary. The tag `nova-v1.7.6.2` extends the prefill option to long prompts. They are all off by default, including after sourcing `nova/sm86.env`.
 
 ## What changed
 
 | Feature | Switch | Recommendation |
 | --- | --- | --- |
-| Short prefill scheduling | `EXL3_NOVA_PREFILL=1` | Test first for short prompts and long conversations with cached prefixes. |
+| Prefill | `EXL3_NOVA_PREFILL=1` | Includes short-pass scheduling, fused GDP input processing and transfer ordering for long prompts. |
 | Multi-token CUDA routing | `EXL3_NOVA_ROUTER=1` | Keep optional. The projection improved in isolation. Overall generation throughput barely changed. |
 | Additional MTP checkpoint | `EXL3_NOVA_MTP_BOUNDARY=1` | Useful for repeated long prompts exactly one token past a page boundary. Budget another checkpoint and a slower first pass. |
+
+## Fresh 32K prefill
+
+On one RTX 3090, the new build processed each of 12 fresh 32768-token inputs at more than 5500 tokens/s. The median was **5645 tokens/s**, up 5.6% from 5346. Median time saved across matched pairs was 330 ms. The [runtime settings](README.md#prefill-on-the-rtx-3090) use the same 2.12 bpw NemoChonk checkpoint, a 262144-token context, Q4/Q4 KV, FP32 recurrent state and the same 4/15 MTP configuration.
+
+| Metric | Prior Nova | New Nova |
+| --- | ---: | ---: |
+| Median prefill, forward order | 5394 tokens/s | 5650 tokens/s |
+| Median prefill, reverse order | 5298 tokens/s | 5635 tokens/s |
+| Prefill range | 5277–5425 tokens/s | 5601–5689 tokens/s |
+| Median engine prefill time | 6.130 s | 5.805 s |
+| Median time to first streamed output | 6.272 s | 5.939 s |
+| Median total request time | 7.777 s | 7.470 s |
+| Median generation | 166.5 tokens/s | 160.9 tokens/s |
+| Total output tokens divided by total generation time | 160.8 tokens/s | 158.5 tokens/s |
+
+Four code prompts and two code reviews ran in forward and reverse order, with a new cache salt on every request. The comparison order was prior then new, followed by new then prior. Prompt hashes, counts, and zero cached tokens were checked for all 12 pairs. Each server used the same initial placement data and tuning cache, with 4096- and 16384-token warmups. Single-sequence sampled output was capped at 256 tokens, with temperature 1, top-p 1, top-k 0 and min-p 0.005. Engine prompt time has roughly 10 ms resolution. The first streamed output may contain reasoning.
+
+The prior build used `nova-v1.7.6.1` with `EXL3_NOVA_PREFILL=1` and four CPU job slots. The new build kept this switch on and used eight CPU job slots. Both kept four GPU weight transfer slots. The combined improvement includes three changes.
+
+* A Triton kernel reads separate Q, K and V projections and combines the convolution, activation, compact layout and Q/K normalization. The saved convolution ring is updated separately to avoid races. With 4096 rows, the isolated input processing time fell from about 1.02 ms to 0.38 ms in a synthetic test.
+* The resident experts' small routing tables enter the transfer queue before large weight copies on eligible passes. The copy stream can still run during the resident expert matrix products.
+* Eight 64-row CPU slots let more work proceed before the GPU has to wait for a reused slot. In one trace, 11 of 28 routed layers exceeded the previous capacity of 256 rows.
+
+Generation varied with the sampled text. The new build produced 3058 tokens in 19.29 s, versus 3072 in 19.10 s. Estimated time per verification round fell from 17.56 to 17.25 ms, while output tokens per round fell from 2.82 to 2.74. These data do not establish a generation speedup. Both builds briefly reported software thermal slowdown. The 32K runs peaked at 82°C. Tuning and profiler requests are excluded from the paired results.
+
+The new build passed exact three-marker retrieval at 32768 and 261888 fresh tokens, image and text checks, two-turn reuse of 8192 tokens, streamed tool arguments and exact tool-result recall. The single 261888-token prompt measured **4880 tokens/s**. The kernel tests compare every BF16 output and the entire convolution ring bit for bit. The checks do not measure general model quality.
 
 ## Short prefill
 
@@ -58,7 +85,7 @@ The 32,769-token replay result applies to this boundary and exact prompt reuse. 
 
 ## Validation and remaining work
 
-The isolated model run with the scheduler and CUDA router passed text, image, two-turn cache reuse, streamed tool arguments, a follow-up using the tool result and retrieval of three exact markers at both 32768 and 261888 fresh tokens. The long run measured 4648 prefill tokens/s in one sample. These are functional checks. A quality evaluation on mixed prompts is still needed before changing defaults.
+For `nova-v1.7.6.1`, the isolated model run with the scheduler and CUDA router passed text, image, two-turn cache reuse, streamed tool arguments, a follow-up using the tool result and retrieval of three exact markers at both 32768 and 261888 fresh tokens. The long run measured 4648 prefill tokens/s in one sample. These are functional checks. A quality evaluation on mixed prompts is still needed before changing defaults.
 
 | Branch | Finding or next check |
 | --- | --- |
