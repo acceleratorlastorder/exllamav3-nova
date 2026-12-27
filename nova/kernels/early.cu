@@ -29,7 +29,7 @@ __device__ __forceinline__ void norm4(float (&x)[4],const __nv_bfloat16 *weight,
     #pragma unroll
     for(int i=0;i<4;i++) out[t*4+i]=__float2half_rn(x[i]*__bfloat162float(weight[t*4+i])*scale);
 }
-template<bool Add,bool Shortcut>
+template<bool Add,bool Shortcut,bool SumFromZero=false>
 __global__ __launch_bounds__(T) void collapse(
     float *x,const float *y,const float *write,const float *gain,const float *alpha,
     const __nv_bfloat16 *weight,half *out,float eps,const float *prealpha,
@@ -48,6 +48,9 @@ __global__ __launch_bounds__(T) void collapse(
             x[k+2*W+i]=d=update(d,v,gain[2],write[2]);
         }
         r[i]=blend(a,b,d,alpha);
+        // The native attention-only read sums from positive zero. Match the
+        // sign even when every product is -0, before applying the norm weight.
+        if constexpr(SumFromZero) r[i]=__fadd_rn(0.f,r[i]);
     }
     if constexpr(Shortcut) norm4(before,preweight,pre+row*W,eps,p[1]);
     norm4(r,weight,out+row*W,eps,p[0]);
@@ -70,5 +73,13 @@ EX int combine(cudaStream_t stream,int n,float*x,const float*y,const float*w,con
 EX int write_out(cudaStream_t stream,int n,float*x,const float*y,const float*w,const float*g){
     if(n<1||n>8||!x||!y||!w||!g)return -1;
     write_back<<<n*3*(W/256),256,0,stream>>>(x,y,w,g);
+    return int(cudaPeekAtLastError());
+}
+
+EX int read_attention(cudaStream_t stream,int n,float*x,const float*alpha,
+                      const __nv_bfloat16*weight,half*out,float eps){
+    if(n<2||n>5||!x||!alpha||!weight||!out)return -1;
+    collapse<false,false,true><<<n,T,0,stream>>>(x,nullptr,nullptr,nullptr,alpha,
+                                                 weight,out,eps,nullptr,nullptr,nullptr);
     return int(cudaPeekAtLastError());
 }
