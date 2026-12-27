@@ -52,7 +52,7 @@ cpu_unload. The worker process itself lives in model/moe_cpu_host.py.
 EXPERT_STATS_DIR = None
 
 
-def _expert_stats_path(config, num_experts):
+def _expert_stats_path(config, num_experts, long_run=False):
     """Per-model file for the routed-expert frequencies the dynamic placement collects, keyed on
     the model directory and the expert count (a stale or foreign profile only costs what the
     default identity placement costs anyway)"""
@@ -62,13 +62,15 @@ def _expert_stats_path(config, num_experts):
     if root is None:
         cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         root = os.path.join(cache, "exllamav3", "expert_stats")
+    if long_run:
+        root = os.path.join(root, "nova-long")
     return os.path.join(root, key + ".json")
 
 
-def _expert_stats_load(config, num_experts):
+def _expert_stats_load(config, num_experts, long_run=False):
     import json
     try:
-        with open(_expert_stats_path(config, num_experts)) as f:
+        with open(_expert_stats_path(config, num_experts, long_run)) as f:
             d = json.load(f)
         return d.get("layers", {})
     except (OSError, ValueError):
@@ -91,7 +93,8 @@ def save_expert_stats(infer_params):
     for m in reg:
         if m._split_hist is None or getattr(m, "tid2eid_key", None):
             continue
-        hist = m._split_hist.tolist()
+        profile = getattr(m, "_nova_profile", None)
+        hist = m._split_hist.tolist() if profile is None else profile.snapshot(m._split_hist)
         if sum(hist) <= 0.0:
             continue
         E = m.num_experts
@@ -99,11 +102,11 @@ def save_expert_stats(infer_params):
         counts = [0.0] * E
         for r, c in enumerate(hist):
             counts[perm[r]] = c
-        by_count.setdefault(E, {})[m.key] = counts
-    for E, counted in by_count.items():
-        layers = _expert_stats_load(config, E)
+        by_count.setdefault((E, profile is not None), {})[m.key] = counts
+    for (E, long_run), counted in by_count.items():
+        layers = _expert_stats_load(config, E, long_run)
         layers.update(counted)
-        path = _expert_stats_path(config, E)
+        path = _expert_stats_path(config, E, long_run)
         try:
             os.makedirs(os.path.dirname(path), exist_ok = True)
             fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path), suffix = ".tmp")
@@ -116,6 +119,43 @@ def save_expert_stats(infer_params):
 
 _rank = os.environ.get("EXL3_NEMO_RANKED_SWAP","0") == "1"
 
+_long_run = os.environ.get("EXL3_NOVA_LONG_RUN") == "1"
+
+
+def _use_long_run(module):
+    return (_long_run and _rank and module._split_dynamic and not module._split_spares
+            and type(module.config).__name__ == "NemoChonkConfig"
+            and getattr(module.config.infer_params, "moe_cpu_component", "text") == "text"
+            and not torch.are_deterministic_algorithms_enabled())
+
+
+class _RoutingProfile:
+    """Long-run placement from upstream PR 847, adapted for Nova's ranked sweep.
+
+    Counts are in router order. A physical slot exchange does not move them.
+    The recent counter is halved by the sweep, so subtract the retained half
+    before adding newly observed routes to the long-run profile.
+    """
+
+    def __init__(self, counts):
+        self.long = torch.tensor(counts, dtype=torch.float32, device="cpu")
+        self.folded = torch.zeros_like(self.long)
+
+    def snapshot(self, hist):
+        # A save between sweeps must neither decay the history nor count hits twice.
+        return (self.long + (hist.cpu() - self.folded)).tolist()
+
+    def update(self, hist):
+        recent = hist.to("cpu", copy=True)
+        self.long.mul_(0.99).add_(recent - self.folded)
+        self.folded = recent * 0.5
+        total = float(recent.sum())
+        mass = float(self.long.sum())
+        if total <= 0 or mass <= 0:
+            return recent.tolist()
+        return (self.long * (0.7 * total / mass) + recent * 0.3).tolist()
+
+
 def _ranked_sweep(reg, budget):
     """Use the limited transfer budget where it saves the most CPU picks.
     Pair within each layer, compare expected hits saved per token across layers.
@@ -123,25 +163,37 @@ def _ranked_sweep(reg, budget):
     """
     import time
     started = time.perf_counter()
-    hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.6))
-    floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 1.5))
+    base_hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.6))
+    base_floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 1.5))
     verify = os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY")
     candidates, maps = [], []
     for layer, m in enumerate(reg):
         perm = m._split_map.cpu().clone()
         maps.append(perm)
-        counts = m._split_hist.tolist()
+        profile = getattr(m, "_nova_profile", None)
+        if profile is None:
+            counts = m._split_hist.tolist()
+            hyst, floor = base_hyst, base_floor
+        else:
+            counts = profile.update(m._split_hist)
+            hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.2))
+            floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 1.0))
         total = sum(counts)
         if total <= 0:
             continue
-        threshold = max(4.0, floor * total / m.num_experts)
+        threshold = floor * total / m.num_experts
+        if profile is None:
+            threshold = max(4.0, threshold)
         gpu, cpu = [], []
         for r, slot in enumerate(perm.tolist()):
             (gpu if slot < m.cpu_split_first else cpu).append((counts[r], r))
         gpu.sort()
         cpu.sort(reverse=True)
         for (low, cold), (high, hot) in zip(gpu, cpu):
-            if high < max(threshold, hyst * max(low, 1.0)):
+            if profile is None:
+                if high < max(threshold, hyst * max(low, 1.0)):
+                    break
+            elif high < max(threshold, hyst * low) or high - low < 3.0 * (high + low) ** 0.5:
                 break
             candidates.append(((high - low) / total, layer, cold, hot))
     candidates.sort(reverse=True)
@@ -642,6 +694,7 @@ class BlockSparseMLP_CPU:
         self.cpu_offload = False
         self.cpu_split_first = None   # split offload: first CPU-resident (tail) expert index
         self._split_map = None        # dynamic placement: router id -> physical slot
+        self._nova_profile = None
 
     def cpu_maybe_offload_load(self, device, **kwargs) -> bool:
         """Whole-layer offload claim: when the budget allows and the layer is eligible,
@@ -764,6 +817,7 @@ class BlockSparseMLP_CPU:
                     reg.remove(self)
                 self._split_map = None
                 self._split_hist = None
+                self._nova_profile = None
                 self._split_pending = None
                 self.config.infer_params.moe_cpu_promote_state = None
         if self.cpu_offload:
@@ -1124,6 +1178,7 @@ class BlockSparseMLP_CPU:
         # that, the profile a previous run of this model saved (save_expert_stats). The expert
         # lists are permuted hottest first, so the GPU slice holds the frequent experts from
         # the first token and the worker the rare ones; the dynamic map then starts from there
+        long_run = _use_long_run(self)
         counts = None
         if not self.tid2eid_key:
             stats_path = os.environ.get("EXL3_MOE_CPU_SPLIT_STATS")
@@ -1133,7 +1188,10 @@ class BlockSparseMLP_CPU:
                 if counts is None:
                     print(f" !! {self.key}: no routing stats for layer, tail placement unpermuted")
             else:
-                counts = _expert_stats_load(self.config, self.num_experts).get(self.key)
+                if long_run:
+                    counts = _expert_stats_load(self.config, self.num_experts, True).get(self.key)
+                if counts is None:
+                    counts = _expert_stats_load(self.config, self.num_experts).get(self.key)
         if counts is not None and len(counts) == self.num_experts:
             perm = sorted(range(self.num_experts), key = lambda e: -counts[e])
             self._split_perm = perm
@@ -1142,6 +1200,9 @@ class BlockSparseMLP_CPU:
             self.ups = [self.ups[e] for e in perm]
             self.downs = [self.downs[e] for e in perm]
             self._split_seeded = True
+        if long_run:
+            seed = [counts[e] for e in self._split_perm] if self._split_seeded else [0.0] * self.num_experts
+            self._nova_profile = _RoutingProfile(seed)
 
         self.device = torch.device(device)
 
