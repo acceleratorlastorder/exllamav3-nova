@@ -50,3 +50,9 @@ The switch is read once for each newly queued text request. It persists in the u
 ## Short prefill experiment
 
 Use `EXL3_NOVA_PREFILL=1` to test the measured expert-streaming crossover. It is off by default. The setting only applies to the main NemoChonk component with a pinned CPU expert arena on SM86. A manually configured `EXL3_MOE_STREAM_T` takes precedence. The scheduler keeps the bandwidth probe and caps its result at 4 for 32–64 rows, 6 for 65–128 rows and 8 for 129–4096 rows. Other sizes keep the original policy. Row counts refer to individual prefill passes, which can include a 255-row final pass. Moving an expert between CPU and GPU can change rounding. Deterministic PyTorch runs retain the original policy.
+
+## Optional CUDA routing experiment
+
+Set `EXL3_NOVA_ROUTER=1` before starting the engine to reuse the existing FP32 CUDA gate projection during multi-token verification. The accelerated path targets contiguous half inputs with 3072 features, 512 experts, top 10 and 2–16 rows on SM86. It skips explicit prefill, LoRA, backend overrides and deterministic mode. Selection and weighting still run in the original grouped DS3 kernel. The projection matches the single-row path in the included tests. Rounding may differ from the multi-row PyTorch reference. This option is off by default.
+
+Run the focused tests from the root of this checkout with `python3 -m pytest -q tests/generator/test_nova_*.py tests/moe_cpu/test_nova_*.py`.

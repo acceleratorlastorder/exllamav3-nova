@@ -15,6 +15,7 @@ from ..util.tensor import g_tensor_cache
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
 ROUTING_CACHE_ROWS = 128
+_nova_router = os.environ.get("EXL3_NOVA_ROUTER") == "1"
 
 # Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
 # instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
@@ -215,7 +216,8 @@ def routing_ds3(bsz, cfg, y, params):
     with hundreds of experts the selection margins sit below fp16 resolution), group scores
     from each group's two best biased scores, the topk_group best groups eligible, top-K over
     those, weights from the unbiased scores. Single rows project with the fixed-order fp32
-    GEMV, other row counts with an fp32 matmul; selection and weights run in one kernel
+    GEMV, which Nova can also use on short verification batches. Other row counts use
+    an fp32 matmul. Selection and weights run in one kernel
     (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params)
@@ -229,6 +231,20 @@ def routing_ds3(bsz, cfg, y, params):
         logits = cfg.router_logits_f32_bsz1
         ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
         selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+    elif (_nova_router and 2 <= bsz <= 16 and E == 512 and cfg.num_experts_per_tok == 10
+          and cfg.gate_tensor.shape == (3072, E) and cfg.gate_tensor.dtype == torch.half
+          and y.is_cuda and y.is_contiguous() and y.dtype == torch.half and y.numel() == bsz * 3072
+          and y.data_ptr() % 4 == 0 and y.device == cfg.gate_tensor.device
+          and not params.get("prefill") and not params.get("use_lora") and "backend" not in params
+          and torch.version.hip is None and torch.cuda.get_device_capability(y.device) == (8, 6)
+          and not torch.are_deterministic_algorithms_enabled()):
+        # The CUDA binding accepts more than one row. Match the single-row FP32
+        # reduction and reuse its gate layout. The generic DS3 workspace is half.
+        if cfg.gate_tensor_t is None:
+            cfg.gate_tensor_t = cfg.gate_tensor.T.contiguous()
+        logits = g_tensor_cache.get(y.device, (16, E), torch.float, "nova_ds3_logits")[:bsz]
+        ext.routing_gemv_f32(y.view(bsz, 3072), cfg.gate_tensor_t, logits)
+        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
     else:
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
