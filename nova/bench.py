@@ -2,6 +2,7 @@
 import argparse
 from ipaddress import ip_address
 import json
+from math import isfinite
 from statistics import median
 from time import perf_counter
 from urllib.parse import urlsplit
@@ -52,7 +53,7 @@ def sized(tokenizer, template, count, seed):
     raise ValueError(f"Could not build an exact {count}-token prompt with this template")
 
 
-def measure(client, url, payload, count, fresh):
+def measure(client, url, payload, count, fresh, engine_rate=False):
     t0 = perf_counter()
     first = usage = None
     with client.post(url + "/chat/completions", stream=True, json=payload,
@@ -78,6 +79,11 @@ def measure(client, url, payload, count, fresh):
     reuse = usage["prompt_tokens_details"]["cached_tokens"]
     if not 0 <= reuse < count or (fresh and reuse):
         raise RuntimeError("Unexpected cache reuse. Check support for cache_salt.")
+    if engine_rate:
+        rate = usage.get("prompt_tokens_per_sec")
+        if not fresh or type(rate) not in (float, int) or not isfinite(rate) or rate <= 0:
+            raise RuntimeError("Expected a fresh prompt with a positive prompt_tokens_per_sec")
+        return reuse, first, rate
     return reuse, first
 
 
@@ -88,6 +94,8 @@ def main():
     parser.add_argument("--tokenizer", required=True)
     parser.add_argument("--sizes", type=int, nargs="+", default=[64, 128, 256, 512, 1024, 4096])
     parser.add_argument("--repeats", type=int, default=6)
+    parser.add_argument("--engine-rate", action="store_true",
+                        help="Append median engine prefill tokens/s on fresh prompts")
     args = parser.parse_args()
     if args.repeats < 1 or min(args.sizes) < 1:
         parser.error("Use positive sizes and repeat count")
@@ -110,18 +118,23 @@ def main():
         warmup = args.sizes[-1]
         measure(client, args.url, dict(body(sized(tokenizer, template, warmup, 1)),
                                       cache_salt=uuid4().hex), warmup, True)
-        print("tokens,pairs,fresh_ttft_ms,repeat_ttft_ms,min_cached,max_cached", flush=True)
+        suffix = ",fresh_prefill_tps" if args.engine_rate else ""
+        print("tokens,pairs,fresh_ttft_ms,repeat_ttft_ms,min_cached,max_cached" + suffix, flush=True)
         for n in args.sizes:
-            cold, repeated, cached = [], [], []
+            cold, repeated, cached, rates = [], [], [], []
             for i in range(args.repeats):
                 payload = body(sized(tokenizer, template, n, 210000 + i * 10000 + n))
                 payload["cache_salt"] = uuid4().hex
-                cold.append(measure(client, args.url, payload, n, True)[1])
+                result = measure(client, args.url, payload, n, True, engine_rate=args.engine_rate)
+                cold.append(result[1])
+                if args.engine_rate:
+                    rates.append(result[2])
                 hit, elapsed = measure(client, args.url, payload, n, False)
                 repeated.append(elapsed)
                 cached.append(hit)
+            suffix = f",{median(rates):.2f}" if rates else ""
             print(f"{n},{len(cold)},{median(cold):.2f},{median(repeated):.2f},"
-                  f"{min(cached)},{max(cached)}", flush=True)
+                  f"{min(cached)},{max(cached)}{suffix}", flush=True)
 
 
 if __name__ == "__main__":
