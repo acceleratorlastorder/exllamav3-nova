@@ -17,6 +17,7 @@ from .pagetable import PageTable, is_content_hash
 from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
+from . import nova_draft
 from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..model.moe_cpu_affinity import sync_host_torch_threads
 from ..modules.block_sparse_mlp_cpu import promote_tick
@@ -47,6 +48,7 @@ class Generator:
     sparse_head = None
     _sparse_flag = False
     _decode_hot = False
+    _nova_copy = False
 
     def __init__(
         self,
@@ -716,6 +718,8 @@ class Generator:
             return serials
 
         job.prepare_for_queue(self, self.job_serial)
+        if self._nova_copy:
+            job._nova_draft = nova_draft.for_job(self, job)
         self.job_serial += 1
         self.pending_jobs.append(job)
         if self.disk_page_cache is not None:
@@ -885,7 +889,13 @@ class Generator:
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         self._mtp_stepped = False
-        draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
+        adaptive_job = self.active_jobs[0] if self._nova_copy and len(self.active_jobs) == 1 else None
+        policy = getattr(adaptive_job, "_nova_draft", None)
+        limit = self.num_draft_tokens if self.draft_model else 0
+        if policy is not None:
+            remaining = adaptive_job.max_new_tokens - adaptive_job.new_tokens
+            limit = min(policy.cap, self.max_draft_tokens, max(1, remaining - 1))
+        draft_window = self.row_limited(limit) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
@@ -935,7 +945,16 @@ class Generator:
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
 
+        measure = policy is not None and draft_tokens is not None and round_start is not None
+        if measure:
+            before = adaptive_job.new_tokens
+            accepted_before = adaptive_job.accepted_draft_tokens
         self.iterate_gen(results, draft_tokens)
+        if measure and self.active_jobs and self.active_jobs[0] is adaptive_job:
+            accepted = adaptive_job.accepted_draft_tokens - accepted_before
+            # Ignore rewinds, requeues and the final truncated pass.
+            if adaptive_job.new_tokens - before == accepted + 1:
+                policy.observe(draft_tokens.shape[-1], accepted, time.perf_counter() - round_start)
         if not self.active_jobs and self.draft_model and self.mtp_draft:
             # No draft follows the last verify: let the workers nap
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
@@ -944,7 +963,7 @@ class Generator:
             self._decode_hot = False
         # A copy round uses one head call. Its cost is not representative of MTP.
         if (round_start is not None and draft_tokens is not None
-                and not (self._nova_copy and draft_tokens.shape[-1] > self.num_draft_tokens)):
+                and not (self._nova_copy and draft_tokens.shape[-1] == self.hybrid_draft_tokens)):
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
             self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
@@ -1436,7 +1455,8 @@ class Generator:
         # Greedy sample batched draft tokens. As in iterate_draftmodel_gen, drafting stops once
         # every row's running product of estimated conditional acceptance probabilities falls
         # below the confidence target, keeping the first low-confidence token as the label probe
-        cal = self.draft_calibrator
+        policy = getattr(self.active_jobs[0], "_nova_draft", None) if self._nova_copy else None
+        cal = policy.calibrator if policy is not None else self.draft_calibrator
         conf_cols = []
         reach = None
         # The drafted ids stay on the device inside the loop: each step's argmax feeds the next step's
@@ -1541,6 +1561,7 @@ class Generator:
                 "ids": self.draft_ids_pinned[:batch_size, :window],
                 "conf": torch.cat(conf_cols, dim = 1),
                 "window": window,
+                "calibrator": cal,
             }
 
         return self.draft_ids_pinned[:, :window]
@@ -2470,7 +2491,7 @@ class Generator:
         if self.draft_calibrator is not None and self._draft_conf_round is not None:
             st = self._draft_conf_round
             self._draft_conf_round = None
-            cal = self.draft_calibrator
+            cal = st.get("calibrator", self.draft_calibrator)
             row = 0
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx: continue
@@ -2632,6 +2653,8 @@ class Generator:
         # recurrent state.
         num_jobs = self.num_remaining_jobs()
         for job in completed_jobs + requeuing_jobs:
+            if getattr(job, "_nova_draft", None) is not None and job in completed_jobs:
+                job._nova_draft.report()
             if job in requeuing_jobs and self.recurrent_cache is not None:
                 job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
             job.commit_recurrent_checkpoint()
@@ -2642,6 +2665,8 @@ class Generator:
         # their cache pages.
         for job in requeuing_jobs:
             rq_job = job.prepare_for_requeue()
+            if self._nova_copy:
+                rq_job._nova_draft = getattr(job, "_nova_draft", None)
             self.pending_jobs.insert(0, rq_job)
 
         # Defrag. Physical page indices can only be compacted when no active block tables are using them.

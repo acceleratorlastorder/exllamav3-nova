@@ -34,3 +34,15 @@ draft_model:
 The sparse MTP head proposes tokens. The target checks each token using its full vocabulary. A 15-token match in the input can supply the next 15 proposals if the first MTP prediction agrees and the input contains the entire continuation. Image requests use ordinary MTP. The default confidence threshold still applies to serial MTP. The SM86 changes also cover ranked expert exchanges, CPU/GPU overlap, grouped expert transfers, gated delta products, sparse attention, residual updates and activation kernels.
 
 Leave model weights, authentication, serving addresses, system settings and machine-specific measurements outside the repository.
+
+## Experimental adaptive draft lengths
+
+The controller is off by default. Run one command at a time in the same user environment as the server.
+
+```bash
+python3 exllamav3/generator/nova_draft.py status
+python3 exllamav3/generator/nova_draft.py on
+python3 exllamav3/generator/nova_draft.py off
+```
+
+The switch is read once for each newly queued text request. It persists in the user's XDG configuration directory. Each job starts with a cap of four serial MTP tokens. Every eight rounds the controller uses acceptance and measured cost per output token to adjust the cap between one and twelve. The 15-token copy path is independent. Benefits vary by task. The stock four-token limit remains the recommended starting point.
