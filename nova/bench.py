@@ -1,0 +1,128 @@
+"""Measure fresh and repeated synthetic prompts on a private local TabbyAPI instance."""
+import argparse
+from ipaddress import ip_address
+import json
+from statistics import median
+from time import perf_counter
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import requests
+from tokenizers import Tokenizer
+
+
+def loopback(value):
+    target = urlsplit(value)
+    try:
+        local = target.hostname == "localhost" or ip_address(target.hostname).is_loopback
+    except ValueError:
+        local = False
+    if (not local or target.scheme not in ("http", "https") or target.username is not None
+            or target.query or target.fragment or target.path.rstrip("/") != "/v1"):
+        raise argparse.ArgumentTypeError("Supply a loopback TabbyAPI base URL ending in /v1")
+    return value.rstrip("/")
+
+
+def sized(tokenizer, template, count, seed):
+    start = f"Batch {seed:06d}. Read this code.\n"
+    end = "\nReturn only OK."
+    fill = "".join(
+        f"def get_value_{i}(db, key):\n    return db.get(key, {i})  # entry {i} from table {i%31}\n\n"
+        for i in range(count // 10 + 35)
+    )
+    ids = tokenizer.encode(fill, add_special_tokens=False).ids
+
+    def size(text):
+        return len(tokenizer.encode(template.replace("TEMPLATE_PLACEHOLDER", text)).ids)
+
+    cut = count - size(start + end)
+    for _ in range(6):
+        if not 0 < cut <= len(ids):
+            break
+        text = start + tokenizer.decode(ids[:cut], skip_special_tokens=False) + end
+        error = count - size(text)
+        if error == 0:
+            return text
+        cut += error
+    head = start + tokenizer.decode(ids[:max(0, cut - 10)], skip_special_tokens=False)
+    for pad in range(24):
+        text = head + " ." * pad + end
+        if size(text) == count:
+            return text
+    raise ValueError(f"Could not build an exact {count}-token prompt with this template")
+
+
+def measure(client, url, payload, count, fresh):
+    t0 = perf_counter()
+    first = usage = None
+    with client.post(url + "/chat/completions", stream=True, json=payload,
+                     timeout=(5, 300), allow_redirects=False) as response:
+        if response.status_code != 200:
+            raise RuntimeError(f"Chat HTTP status {response.status_code}")
+        for line in response.iter_lines(chunk_size=1):
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            event = json.loads(data)
+            usage = event.get("usage") or usage
+            for choice in event.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if first is None and any(delta.get(k) for k in ("content", "reasoning_content", "reasoning")):
+                    first = (perf_counter() - t0) * 1000
+        else:
+            raise RuntimeError("Incomplete stream")
+    if first is None or not usage or usage["prompt_tokens"] != count:
+        raise RuntimeError("Missing output, usage or exact prompt count")
+    reuse = usage["prompt_tokens_details"]["cached_tokens"]
+    if not 0 <= reuse < count or (fresh and reuse):
+        raise RuntimeError("Unexpected cache reuse. Check support for cache_salt.")
+    return reuse, first
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", type=loopback, required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--tokenizer", required=True)
+    parser.add_argument("--sizes", type=int, nargs="+", default=[64, 128, 256, 512, 1024, 4096])
+    parser.add_argument("--repeats", type=int, default=6)
+    args = parser.parse_args()
+    if args.repeats < 1 or min(args.sizes) < 1:
+        parser.error("Use positive sizes and repeat count")
+    tokenizer = Tokenizer.from_file(args.tokenizer)
+
+    def body(text):
+        return {"model": args.model, "messages": [{"role": "user", "content": text}],
+                "temperature": 0, "reasoning_budget_tokens": 0, "max_tokens": 8,
+                "stream": True, "stream_options": {"include_usage": True}}
+
+    with requests.Session() as client:
+        client.trust_env = False
+        with client.post(args.url + "/apply-template", json=body("TEMPLATE_PLACEHOLDER"),
+                         timeout=(5, 30), allow_redirects=False) as r:
+            if r.status_code != 200:
+                raise RuntimeError(f"Template HTTP status {r.status_code}")
+            template = r.json()["prompt"]
+        if template.count("TEMPLATE_PLACEHOLDER") != 1:
+            raise RuntimeError("Unexpected template")
+        warmup = args.sizes[-1]
+        measure(client, args.url, dict(body(sized(tokenizer, template, warmup, 1)),
+                                      cache_salt=uuid4().hex), warmup, True)
+        print("tokens,pairs,fresh_ttft_ms,repeat_ttft_ms,min_cached,max_cached", flush=True)
+        for n in args.sizes:
+            cold, repeated, cached = [], [], []
+            for i in range(args.repeats):
+                payload = body(sized(tokenizer, template, n, 210000 + i * 10000 + n))
+                payload["cache_salt"] = uuid4().hex
+                cold.append(measure(client, args.url, payload, n, True)[1])
+                hit, elapsed = measure(client, args.url, payload, n, False)
+                repeated.append(elapsed)
+                cached.append(hit)
+            print(f"{n},{len(cold)},{median(cold):.2f},{median(repeated):.2f},"
+                  f"{min(cached)},{max(cached)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

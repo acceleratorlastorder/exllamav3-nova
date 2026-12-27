@@ -56,3 +56,14 @@ Use `EXL3_NOVA_PREFILL=1` to test the measured expert-streaming crossover. It is
 Set `EXL3_NOVA_ROUTER=1` before starting the engine to reuse the existing FP32 CUDA gate projection during multi-token verification. The accelerated path targets contiguous half inputs with 3072 features, 512 experts, top 10 and 2–16 rows on SM86. It skips explicit prefill, LoRA, backend overrides and deterministic mode. Selection and weighting still run in the original grouped DS3 kernel. The projection matches the single-row path in the included tests. Rounding may differ from the multi-row PyTorch reference. This option is off by default.
 
 Run the focused tests from the root of this checkout with `python3 -m pytest -q tests/generator/test_nova_*.py tests/moe_cpu/test_nova_*.py`.
+
+## Compare fresh and repeated prompts
+
+Use an isolated loopback TabbyAPI process with the model already loaded, no authentication and support for `cache_salt`, `apply-template` and streamed usage. Do not disable authentication on a shared service. Supply the API base ending in `/v1`, model identifier and tokenizer location through local shell variables.
+
+```bash
+python3 nova/bench.py --url "$API_BASE" --model "$MODEL_ID" --tokenizer "$TOKENIZER_JSON" \
+    --sizes 255 256 257 511 512 513 --repeats 6
+```
+
+The script uses `requests` and `tokenizers`. It warms up once, generates deterministic synthetic code and checks the token count against server usage. Each pair has a new cache salt. The fresh request must have zero cached tokens. The second request repeats the exact input and reports how many tokens were available for reuse. Reported times run from submission to first nonempty text or reasoning event. Only aggregate counts and timings go to standard output. Repeat with the same settings and the chosen experimental flag toggled, reversing run order for a second pass. These timings include frontend latency and differ from engine-only prefill measurements.
