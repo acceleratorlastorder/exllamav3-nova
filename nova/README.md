@@ -71,6 +71,22 @@ With `EXL3_NOVA_PREFILL=1`, the following paths are available.
 
 A manually configured `EXL3_MOE_STREAM_T` disables both expert scheduling changes. The new kernel and scheduling paths are skipped in PyTorch deterministic mode. The CPU queue length is independent of these checks.
 
+## Long-run expert placement experiment
+
+The `experiment/long-run-placement` branch adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.
+
+```bash
+source nova/sm86.env
+export EXL3_NOVA_PREFILL=1 EXL3_MOE_CPU_SLOTS=8
+export EXL3_NOVA_LONG_RUN=1
+```
+
+This applies to dynamically placed NemoChonk text experts with ranked swaps enabled, zero promotion slots and deterministic mode disabled. Standard Nova transfers and per-layer allocations stay in place. At a sweep, the ranking uses 70% long-run routing share and 30% recent share. The long-run total decays by 1% per sweep. Only new hits are added, including when a save occurs between sweeps. The recent counters still halve at each sweep. A replacement must clear the configured ratio and floor as well as a three-standard-deviation margin. The long-run defaults for `EXL3_MOE_CPU_SWAP_HYST` and `EXL3_MOE_CPU_SWAP_FLOOR` are 1.2 and 1.0. The stock Nova settings keep the limit at 96 exchanges per sweep.
+
+Each layer starts from its saved `expert_stats/nova-long` entry, falling back to its regular entry on first use. Explicit `EXL3_MOE_CPU_SPLIT_STATS` input still takes precedence. The usual model-specific filename and checkpoint ordering are preserved. Unset `EXL3_NOVA_LONG_RUN` and restart to use the regular placement history again. To start with isolated copies, set `XDG_CACHE_HOME` before launch. This also affects other caches.
+
+See [the placement measurements](PLACEMENT.md) for the workload, timing limits and effect of switching subjects.
+
 ## Optional CUDA routing experiment
 
 Set `EXL3_NOVA_ROUTER=1` before starting the engine to reuse the existing FP32 CUDA gate projection during multi-token verification. The accelerated path targets contiguous half inputs with 3072 features, 512 experts, top 10 and 2–16 rows on SM86. It skips explicit prefill, LoRA, backend overrides and deterministic mode. Selection and weighting still run in the original grouped DS3 kernel. The projection matches the single-row path in the included tests. Rounding may differ from the multi-row PyTorch reference. This option is off by default.
