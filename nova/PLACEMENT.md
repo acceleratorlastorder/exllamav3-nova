@@ -1,6 +1,8 @@
 # Long-run expert placement on the RTX 3090
 
-**Keep the standard Nova ranking as the default.** The optional change put more of the frequently selected experts in VRAM after a restart. It cut transfers substantially. The measured workload took about the same time with either policy. The optional code is part of the Nova branch after the v1.7.6.2 tag.
+**Keep the standard Nova ranking as the default.** The optional change put more of the frequently selected experts in VRAM after a restart. It cut transfers substantially. The first timing trial showed little overall difference. The optional code is part of the Nova branch after the v1.7.6.2 tag.
+
+The [controlled follow-up](#why-fewer-cpu-routes-can-save-so-little-time) found that Nova sometimes copied filler from the writing prompts. With generation work held fixed across 44 pairs, long-run placement saved 1.6% of total request time. The gain in generation speed was negligible on the short assignments without filler.
 
 On the 12 paired fresh 32K requests, expert exchanges fell from 313 to 14. Both sets of requests took 88.47 seconds in total. After a restart, 9 of 12 new requests finished sooner with long-run placement. Across the full restart set, 4,608 generated tokens took 50.58 seconds including prefill with the baseline and 50.84 seconds with the candidate.
 
@@ -10,7 +12,7 @@ A swap moves two expert weight sets between GPU and system memory. Nova already 
 
 After the restart, replaying new requests with identical routing counts gave 20.3% fewer CPU selections with long-run placement. Live generation took an estimated 15.93 ms per verification round, down from 16.95 ms. The candidate accepted 47.0% of proposed draft tokens versus 51.5% on baseline. It needed about 2,172 rounds instead of 2,010 to produce the same number of output tokens. Estimated rounds equal generated tokens minus accepted drafts. Changes in accepted drafts depend on the completion text.
 
-Two prose prompts account for much of the difference. The baseline accepted 340 and 344 draft tokens on those replies, versus 233 and 239 with the candidate. Together the two replies took 2.13 seconds longer with the candidate. All prompts remain in the totals. A future timing comparison could replay fixed target tokens and draft lengths to measure the cost of a verification step independently of the generated text.
+Two prose prompts account for much of the difference. The baseline accepted 340 and 344 draft tokens on those replies, versus 233 and 239 with the candidate. Together the two replies took 2.13 seconds longer with the candidate. All prompts remain in the totals. The follow-up below repeats the comparison with identical target tokens, draft proposals and verification schedules. The acceptance difference in these first two runs was sensitive to the text of the replies.
 
 ## Implementation
 
@@ -110,3 +112,47 @@ All 952,320 measured input tokens were processed with zero prompt reuse. The tes
 A separate launch used the same saved history and clean source without the timing instrumentation. It restored all 28 routed layers and checked 34 exchanges against the checkpoint over 5 sweeps. Text, image, three-marker retrieval at 32K, reuse of 8,192 cached tokens, streamed tool arguments and recall of the tool result passed. The regular saved profile stayed unchanged.
 
 The focused tests passed. The GPU checks passed. The generator and CPU MoE test suite reported 584 passed, 99 skipped. See the [runtime guide](README.md#long-run-expert-placement-experiment) for activation and rollback.
+
+## Why fewer CPU routes can save so little time
+
+The [upstream experiment](https://github.com/turboderp-org/exllamav3/pull/847) used Qwen4-35B-A3B on an RTX 4060 Ti. Upstream changed the promotion floor from eight times the layer mean, added global ranking, and tuned the policy on a 36-prompt workload. Upstream reported about 10% faster generation on that workload and little change on seven other prompts after a restart. Nova already ranked gains globally, used a floor of 1.5 times the mean, and exchanged weights directly between pinned memory and VRAM. Nova therefore had less room to improve by changing the ranking alone.
+
+On Nova, bulk prefill does not feed the placement history. Small passes feed the counters, including speculative verification. The CPU worker can run concurrently with the GPU. Reducing the CPU workload helps most when the GPU would otherwise wait for the worker. Counting CPU selections cannot tell us how much of that work was on the critical path. See [CPU-GPU collaborative expert assignment](https://arxiv.org/abs/2610.23006) for a related scheduling approach.
+
+[Speculative decoding](https://proceedings.mlr.press/v202/leviathan23a.html) changes how many tokens a round emits. Useful throughput is output tokens per round divided by time per round. With Nova, one verified match can allow a 15-token continuation from the input instead of a sequence of up to four MTP proposals. The variation is highly dependent on prompt content, as discussed in [SPEED-Bench](https://arxiv.org/abs/2604.09557). Execution on a different device can also change rounding. A greedy run can follow a different continuation after a small change in the top logits.
+
+### Follow-up measurement design
+
+The follow-up used six private launches on the same 3090. Both policies used the merged code. The baseline ran with the history flag unset. The candidate ran with `EXL3_NOVA_LONG_RUN=1` and ranked swaps enabled only when the queue was empty. Each launch started with its own policy's saved counts from the forward pass of the earlier test. Both used two warm-ups and 22 fresh measured requests. The 12 restart prompts above were followed by the ten short assignments again with the filler and repeated instructions removed. The plain assignments had a 256-token output cap. The original tasks kept the 384-token cap. Prompt lengths, output limits and earlier interactions differ between these groups, so their absolute speeds are not directly comparable.
+
+Two normal generations supplied the reference traces. Private instrumentation recorded each proposal, the emitted token IDs, accepted count, and when the prompt-copy path ran. A further four launches replayed the recorded schedules in opposite orders. Both policies ran the baseline trace and both ran the history trace. In replay the model still executed the draft and target forwards and sampling. The harness supplied the recorded draft to verification and forced the recorded output at the sampler boundary. This lets us time matched verification work while the routing policy varies. Each replay used a new cache salt. All proposals, outputs, accepted counts and round boundaries were compared in addition to the prompt and output hashes.
+
+The test cannot establish that identical token choices would emerge naturally from either policy. Internal activations, expert routing, and memory placement can differ. Timing instrumentation and forced token handling add overhead to both replay modes. Compare each mode with its paired run. No replay hooks are present in Nova or in the serving installation.
+
+### What actually happened on the prose prompts
+
+One of the short writing tasks is particularly revealing. During the first restart comparison the baseline reached 322.6 tokens/s and the long-run policy reached 165.8. In the follow-up the same assignment reached 126.4 on baseline and 380.3 with history. The two fast replies across opposite policies had identical text hashes.
+
+On the 380.3 tokens/s run, Nova accepted 328 tokens from 23 long prompt-copy proposals. At least 298 of those tokens came from proposal windows that matched the filler notes used to reach 512 input tokens. The run produced 384 tokens including reasoning. The corresponding baseline run used no long copies. The difference on this one request accounted for 2.07 of the 3.06 seconds saved in the new 22-request comparison. The baseline took 200 rounds on this reply and the candidate took 37. This one difference of 163 rounds exceeded the net reduction of 149 rounds across all 22 replies. For the other 21 replies combined, history needed 14 more rounds. With the repeated notes removed, both modes took one 15-token copy on that assignment.
+
+The workload inadvertently rewarded repeating filler. High copy rates can be useful when a task really calls for copying code or source material. Counting copied filler as original writing exaggerates apparent writing speed. For future testing, keep source reuse as its own category, use unpadded prose, and report both end-to-end timings and a separate comparison with the generation work held fixed.
+
+### Observed and fixed generation work
+
+Each row compares the two policies. Generation rates divide the total number of emitted tokens by total engine generation time. Wall time also includes prefill and serving overhead. Normal generation lets each policy choose its own outputs. Each fixed row reuses one or both recorded schedules. The six launches processed 427,062 fresh measured input tokens in total. All measurements below exclude warm-ups.
+
+| Mode | Pairs | Baseline t/s | History t/s | Baseline ms/round | History ms/round | Baseline wall | History wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Normal generation | 22 | 131.72 | 138.75 | 16.08 | 15.97 | 72.31 s | 69.25 s |
+| Fixed baseline trace | 22 | 129.25 | 130.90 | 16.39 | 16.18 | 73.54 s | 72.48 s |
+| Fixed history trace | 22 | 136.12 | 138.49 | 16.28 | 16.00 | 70.72 s | 69.46 s |
+| Fixed, combined | 44 | 132.59 | 134.59 | 16.33 | 16.09 | 144.25 s | 141.94 s |
+| Fixed, 32K code | 4 | 103.30 | 105.13 | 15.99 | 15.71 | 37.89 s | 37.34 s |
+| Fixed, 512-token assignments | 20 | 134.22 | 137.36 | 16.58 | 16.20 | 67.17 s | 65.77 s |
+| Fixed, plain assignments | 20 | 142.10 | 142.22 | 16.10 | 16.09 | 39.19 s | 38.83 s |
+
+In the fixed comparisons each policy completed 6,619 verification rounds and emitted 14,336 tokens. Generation took 1.48% less time and total request time fell by 1.60%. The candidate finished sooner on 29 of 44 matched requests. Swaps fell from 1,796 to 452. Measured time in placement sweeps went from 1.673 s to 0.620 s.
+
+Placement sweeps consumed just 1.16% of the original wall time. The measured savings in those sweeps were 1.05 s, compared with an overall difference of 2.31 s. Other parts of generation also changed. Excluding the first and last rounds of each request, the target model step including sampling and bookkeeping averaged 14.356 ms on baseline and 14.132 ms with long-run placement, a 1.56% reduction over 6,531 rounds per policy. The final step, which includes queue cleanup, averaged 55.20 ms and 30.68 ms respectively. These timings overlap with the placement measurements and cannot be added to them.
+
+The runs used opposite orders for the two recorded schedules. Each schedule was measured once per policy. The highest GPU temperature across the six launches was 81°C. During fixed replays, thermal slowdown flags appeared in 12 of 1,522 samples. The results are specific to this hardware and workload.
