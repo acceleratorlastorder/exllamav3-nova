@@ -55,12 +55,18 @@ def _warn_hc_pending_mismatch(pend, streams: torch.Tensor):
         )
 
 
+class _NemoPending(tuple):
+    """A stream update that can share the next block's read on the same GPU."""
+
 def hc_flush(params: dict):
     """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
     anything other than the next site's mix reads its streams"""
     p = params.pop("hc_pending", None)
     if p is not None:
         x, y, post, comb = p
+        if isinstance(p, _NemoPending):
+            _write3(x, y, post, comb, False)
+            return
         b, s, H, D = x.shape
         R = b * s
         ext.hc_apply(
@@ -1187,6 +1193,11 @@ class HyperHead(Module):
         return (pre.unsqueeze(-1) * x).sum(dim = 2)
 
 
+_nemo_residual = os.environ.get("EXL3_NEMO_RESIDUAL") == "1"
+_nemo_next = _nemo_residual and os.environ.get("EXL3_NEMO_NEXT") == "1"
+if _nemo_residual:
+    from .wide_nemo import read3 as _read3, write3 as _write3, supported as _residual3, step3 as _step3
+
 class WideResidual(Module):
     """Static-weight multi-stream residual (NemoChonk / Mistral 5 Wide Residual):
       - Read (mix_norm / forward): alpha = sigmoid(read_logit); y = sum_s alpha[s] * streams[:, :, s]
@@ -1286,9 +1297,22 @@ class WideResidual(Module):
         return []
 
     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
+        pending = params.get("hc_pending")
+        if (isinstance(pending, _NemoPending) and pending[0] is streams
+                and _residual3(streams, self._alpha)):
+            params.pop("hc_pending")
+            from .nova_residual import update_norm
+            fused = update_norm(*pending, self._alpha, norm, params)
+            if fused is not None:
+                return self._w, self._gamma, fused[1], True
+            _, y = _step3(*pending, None, self._alpha)
+            return self._w, self._gamma, y, False
         if "hc_pending" in params:
             hc_flush(params)
-        y = (streams * self._alpha).sum(dim = 2)
+        if _nemo_residual and _residual3(streams, self._alpha):
+            y = _read3(streams, self._alpha)
+        else:
+            y = (streams * self._alpha).sum(dim = 2)
         return self._w, self._gamma, y, False
 
     def apply_(
@@ -1298,9 +1322,21 @@ class WideResidual(Module):
         post: torch.Tensor,
         comb: torch.Tensor | None,
         params: dict,
+        defer_wide: bool = False,
     ):
         if "hc_pending" in params:
             hc_flush(params)
+        if (_nemo_residual and _residual3(x, post)
+                and comb is not None and comb.shape == post.shape and comb.device == x.device
+                and comb.dtype == torch.float32 and comb.is_contiguous()
+                and y.device == x.device and y.is_contiguous()
+                and y.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and y.shape == (1, x.shape[1], 3072)):
+            if (_nemo_next and defer_wide and params.get("resid_defer")
+                    and "quant_preserve" not in params and "capture" not in params):
+                params["hc_pending"] = _NemoPending((x, y, post, comb))
+                return x
+            return _write3(x, y, post, comb, "quant_preserve" in params or "capture" in params)
         delta = post * y.float().unsqueeze(2)
         if "quant_preserve" in params or "capture" in params:
             return x * comb + delta
@@ -1312,7 +1348,10 @@ class WideResidual(Module):
         assert not self.use_write, "site-form WideResidual is consumed via mix_norm()/apply_()"
         if "hc_pending" in params:
             hc_flush(params)
-        out = (x * self._alpha).sum(dim = 2)
+        if _nemo_residual and _residual3(x, self._alpha):
+            out = _read3(x, self._alpha)
+        else:
+            out = (x * self._alpha).sum(dim = 2)
         dt = out_dtype or self.out_dtype
         return out if dt is None else out.to(dt)
 

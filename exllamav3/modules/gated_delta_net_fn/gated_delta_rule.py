@@ -148,6 +148,7 @@ def gated_delta_rule_fn(
     channelwise_g: bool = False,
     slots_in: torch.Tensor | None = None,
     qkv_tuple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    compact_gdp: bool = False,
 ):
     if params is None:
         params = {}
@@ -242,10 +243,14 @@ def gated_delta_rule_fn(
         core_attn_out = []
         for i, (so, si) in enumerate(zip(rows_out, rows_in)):
             state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-            core_attn, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                state, save_state,
-            )
+            if compact_gdp:
+                from ..nemo_gdp import compact
+                core_attn, new_state = compact(q, k, v, g, beta, state, save_state)
+            else:
+                core_attn, new_state = _chunked_scan(
+                    chunk_gated_delta_rule, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
+                    state, save_state,
+                )
             if save_state and state is not None:
                 recurrent_state[so, 0].copy_(new_state.squeeze(0))
             core_attn_out.append(core_attn)

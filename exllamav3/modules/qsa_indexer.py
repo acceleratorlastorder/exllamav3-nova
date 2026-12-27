@@ -796,7 +796,7 @@ class QSAIndexer(Module):
                             qsa_sparse_attend_union(
                                 q[b].contiguous(), kd_n.view(-1, kvh, hd), vd_n.view(-1, kvh, hd), pool_idx, pos0,
                                 self.block_topk, cr, attn.sm_scale,
-                                block_table = _get_identity_bt(q.device, n), page_size = PAGE_SIZE, out = o[b],
+                                block_table = _get_identity_bt(q.device, n), page_size = PAGE_SIZE, out = o[b], identity_window = (cr == 1),
                             )
                         else:
                             self._union_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, pos0, bt_b, o[b])
@@ -993,6 +993,48 @@ class QSAIndexer(Module):
             )
 
 
+_nemo_radix_enabled = os.environ.get("EXL3_NEMO_RADIX", "0") == "1"
+if _nemo_radix_enabled:
+    # Exact SM86 prefill specialization. Decode, other strides and small/other
+    # tile sizes retain the native extension's path.
+    import ctypes
+    from pathlib import Path
+    _radix = ctypes.CDLL(str(Path(__file__).resolve().parents[1] / "_nova/radix.so")).run_radix
+    _ip = ctypes.c_int
+    _vp = ctypes.c_void_p
+    _radix.argtypes = [_vp,_ip,_ip,_vp,_vp,_vp,_ip,_ip,_vp]
+    _radix.restype = _ip
+
+    _radix_seen = False
+    def _radix2048(scores, ids, vals=None, counts=None, slot=-1, offset=0):
+        rows, width = scores.shape
+        dev = scores.device
+        if (scores.stride() != (32768, 1) or scores.data_ptr() % 16 or
+            scores.dtype != torch.float32 or not 32 <= rows <= 1024 or not 2048 <= width <= 32768 or
+            ids.dtype != torch.int32 or not ids.is_contiguous() or ids.device != dev or
+            dev.type != 'cuda' or torch.cuda.get_device_capability(dev) != (8,6)):
+            return False
+        if slot == -1:
+            if ids.shape != (rows,2048) or offset != 0:
+                return False
+        elif (slot not in (0,1) or offset < 0 or offset % 32768 or offset > 1048576 or
+              ids.shape != (rows,2,2048) or vals.shape != ids.shape or
+              counts.shape != (rows,2) or vals.dtype != torch.float32 or counts.dtype != torch.int32 or
+              not all(t.is_contiguous() and t.device == dev for t in (vals,counts))):
+            return False
+        with torch.cuda.device(dev):
+            err = _radix(scores.data_ptr(), width, rows, ids.data_ptr(),
+                         vals.data_ptr() if slot >= 0 else None, counts.data_ptr() if slot >= 0 else None,
+                         slot, offset, torch.cuda.current_stream(dev).cuda_stream)
+            if err:
+                raise RuntimeError(f"SM86 radix selection launch error {err}")
+        global _radix_seen
+        if not _radix_seen:
+            print("Nemo SM86 active | CUDA selection | 2048 positions", flush=True)
+            _radix_seen = True
+        return True
+
+
 class DSAIndexer(Module):
     """
     Token-level NoPE DeepSeek-style Lightning Indexer plugin for Attention (NemoChonk / Mistral 5).
@@ -1187,6 +1229,9 @@ class DSAIndexer(Module):
         if out is None:
             out = torch.empty((seq, k_pad), dtype = torch.int32, device = dev)
         k_sel = self.token_budget
+        nemo_radix = (k_sel == 2048 and seq >= 512 and self.SEL_TILE == 32768
+                      and self.SCORE_DTYPE == torch.float and k_pad == 2048
+                      and _nemo_radix_enabled)
         epp = PAGE_SIZE if bt_b is not None else 0
         t_tile = self.SEL_TILE
         if bt_b is not None:
@@ -1219,7 +1264,8 @@ class DSAIndexer(Module):
             w_slab = w_c[r0:r1]
             if T_slab <= t_tile:
                 sc = tile_scores(q_slab, w_slab, rows, r0, 0, T_slab)
-                ext.dsa_topk(sc, out[r0:r1], min(k_sel, T_slab), None, 0)
+                if not (nemo_radix and _radix2048(sc, out[r0:r1])):
+                    ext.dsa_topk(sc, out[r0:r1], min(k_sel, T_slab), None, 0)
             else:
                 ws = [(torch.empty((rows, 2, k_pad), dtype = torch.int32, device = dev),
                        torch.empty((rows, 2, k_pad), dtype = self.SCORE_DTYPE, device = dev),
@@ -1230,7 +1276,8 @@ class DSAIndexer(Module):
                     t1 = min(t0 + t_tile, T_slab)
                     sc = tile_scores(q_slab, w_slab, rows, r0, t0, t1)
                     w_idx, w_scr, w_cnt = ws[cur]
-                    ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, 1, min(k_sel, t1 - t0), t0)
+                    if not (nemo_radix and _radix2048(sc, w_idx, w_scr, w_cnt, 1, t0)):
+                        ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, 1, min(k_sel, t1 - t0), t0)
                     if n == len(tiles) - 1:
                         ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, out[r0:r1], None, None, k_sel)
                     else:

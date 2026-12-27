@@ -2429,6 +2429,24 @@ class MoeCpuHost:
 
         fused_t = self._stream_fused_t(spec, aux, h)
         ordered_streamed = self._order_streamed_experts(streamed, counts_h, fused_t)
+        # Keep the large reconstructions in groups of similar length, preserving
+        # physical order inside each DMA slot and the original small-expert tiers.
+        if (h == 768 and rows >= 4096 and not gated and blocks is not None
+                and tuple(pd["u"][:2]) == (768, 4096) and tuple(pd["d"][:2]) == (4096, 768)
+                and os.environ.get("EXL3_NOVA_GROUPS", "0") == "1"
+                and y.is_cuda and torch.cuda.get_device_capability(y.device) == (8, 6)
+                and not torch.are_deterministic_algorithms_enabled()):
+            from ..modules.moe_batch_recon import DETERMINISTIC
+            if not DETERMINISTIC:
+                heavy = sorted((e for e in ordered_streamed if counts_h[e] > fused_t),
+                               key=lambda e: -counts_h[e])
+                ordered_streamed[:len(heavy)] = [
+                    e for i in range(0, len(heavy), per_slot)
+                    for e in sorted(heavy[i:i + per_slot])
+                ]
+                if not getattr(self, "_nova_group_seen", False):
+                    print("Nova SM86 active | size grouped streamed experts", flush=True)
+                    self._nova_group_seen = True
         batches = [ordered_streamed[i0 : i0 + per_slot]
                    for i0 in range(0, len(ordered_streamed), per_slot)]
 

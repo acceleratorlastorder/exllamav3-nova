@@ -495,6 +495,21 @@ class Generator:
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
         self.sparse_head = None
         self._sparse_flag = False
+        # Nemo's MTP can borrow a sparse vocabulary projection while the target
+        # always verifies against its own full projection. No persistent token profile.
+        _nemo_cap = int(os.environ.get("EXL3_NEMO_SPARSE_DRAFT", "0"))
+        _nemo_sparse = (
+            0 < _nemo_cap <= 16384 and not sparse_draft_head and self.mtp_draft
+            and self.draft_model.__class__.__name__ == "NemoChonkMTPModel"
+            and not model.loaded_tp and torch.cuda.get_device_capability() == (8, 6)
+        )
+        self._nemo_min_vocab = max(0, min(_nemo_cap, int(os.environ.get("EXL3_NEMO_MIN_VOCAB", "0")))) if _nemo_sparse else 0
+        self._nova_copy = (
+            _nemo_sparse and self.max_batch_size == 1
+            and self.num_draft_tokens == 4 and self.hybrid_draft_tokens == 15
+        )
+        if _nemo_sparse:
+            sparse_draft_head = _nemo_cap
         if sparse_draft_head and self.draft_model is not None and not model.loaded_tp:
             from ..modules.sparse_head import token_stats_path
             # Drafters with a head of their own (Gemma4 assistant) take the subset there; the others borrow the
@@ -503,7 +518,7 @@ class Generator:
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
             vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
             sh_kwargs = {
-                "profile_path": token_stats_path(model.config.directory, vocab_size),
+                "profile_path": None if _nemo_sparse else token_stats_path(model.config.directory, vocab_size),
                 "embedding": model.modules[0] if self.mtp_draft else None,
             }
             if self.solospec_draft:
@@ -514,6 +529,8 @@ class Generator:
                 **sh_kwargs,
             )
             self.sparse_head.benchmark()
+            if _nemo_sparse:
+                print("Nemo SM86 enabled | MTP draft vocabulary |", _nemo_cap, flush=True)
 
 
     def num_remaining_jobs(self):
@@ -872,6 +889,18 @@ class Generator:
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
+            # A handful of prompt identifiers is a poor substitute for the full
+            # vocabulary. Use the original MTP head until the shortlist grows.
+            # During this phase limit serial proposals to the head's native depth.
+            if self._nemo_min_vocab and self.sparse_head.n_active < self._nemo_min_vocab:
+                self._sparse_flag = False
+                draft_window = min(draft_window, self.draft_model.caps.get("default_draft_size") or 3)
+                if not getattr(self, "_nemo_full_used", False):
+                    print("Nemo SM86 active | full MTP until", self._nemo_min_vocab, flush=True)
+                    self._nemo_full_used = True
+            if self._sparse_flag is True and os.environ.get("EXL3_NEMO_SPARSE_DRAFT") and not getattr(self, "_nemo_sh_used", False):
+                print("Nemo SM86 active | sparse MTP |", self.sparse_head.n_active, flush=True)
+                self._nemo_sh_used = True
             round_start = time.perf_counter()
         if self.draft_model and draft_window > 0:
             if self.solospec_draft:
@@ -901,7 +930,7 @@ class Generator:
                 self._decode_hot = True
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
-        if self.hybrid_draft_tokens:
+        if self.hybrid_draft_tokens and not self._nova_copy:
             draft_tokens = self.iterate_hybrid_gen(
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
@@ -913,7 +942,9 @@ class Generator:
         if self._decode_hot and not self.active_jobs:
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
             self._decode_hot = False
-        if round_start is not None and draft_tokens is not None:
+        # A copy round uses one head call. Its cost is not representative of MTP.
+        if (round_start is not None and draft_tokens is not None
+                and not (self._nova_copy and draft_tokens.shape[-1] > self.num_draft_tokens)):
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
             self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
@@ -1313,6 +1344,33 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def _nova_continuation(self, first: torch.Tensor) -> torch.Tensor | None:
+        """Propose copied text for a single NemoChonk job after one MTP step."""
+        if len(self.active_jobs) != 1 or first.shape != (1, 1):
+            return None
+        job = self.active_jobs[0]
+        # Image embedding indices are local to prefill. Do not propose them for decode.
+        if job.embeddings or job.sam is None:
+            return None
+        width = self.hybrid_draft_tokens
+        if job.new_tokens < width or self.row_limited(width) != width:
+            return None
+        # Require a full window of agreement with an earlier part of the prompt.
+        # Repeated text in the reply and short phrases make poor long drafts.
+        seq = job.sequences[0]
+        if len(seq.input_ids) < 2 * width:
+            return None
+        begin, end = job.suffix_match(seq.sequence_ids.torch())
+        if end - begin < width or end + width > len(seq.input_ids):
+            return None
+        ids = seq.input_ids.torch()[:, end:end + width]
+        # Only read back the first prediction for a long enough suffix. Own the
+        # returned tensor independently of the buffers held by the job.
+        if not torch.equal(ids[:, :1], first.cpu()):
+            return None
+        return ids.clone()
+
+
     def iterate_draftmodel_mtp_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
@@ -1436,6 +1494,17 @@ class Generator:
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
+            # Position K is now populated in the MTP cache. When the first prediction
+            # confirms a long match, use the suffix for the rest of the proposals.
+            # iterate_gen verifies them and refreshes the accepted MTP cache entries
+            # from target states. On disagreement keep the ordinary confidence loop.
+            if idx == 0 and self._nova_copy:
+                continuation = self._nova_continuation(new_ids)
+                if continuation is not None:
+                    if self.hybrid_rounds == 0:
+                        print("Nova SM86 active | confirmed suffix |", self.hybrid_draft_tokens, flush = True)
+                    self.hybrid_rounds += 1
+                    return continuation
             draft_cols.append(new_ids)
             draft_emb = params.get("draft_embedding")
             # Without a row from the sparse head, the next step looks the token up in the embedding table,
@@ -1839,6 +1908,11 @@ class Generator:
             if not job.sparse_head_seeded:
                 job.sparse_head_seeded = True
                 sh.observe(seq.sequence_ids.torch(), sh.prompt_weight)
+                # Include new prompt identifiers on the first update for this job.
+                # Otherwise observations can sit queued for 128 generated tokens.
+                # maintain() performs the usual device transfer, rebuild and checks.
+                if self._nemo_min_vocab:
+                    sh.since_rebuild = max(sh.since_rebuild, sh.rebuild_interval)
             elif n > 0:
                 sh.observe(seq.sequence_ids.torch_slice(len(seq.sequence_ids) - n, None), 1.0)
         sh.maintain()

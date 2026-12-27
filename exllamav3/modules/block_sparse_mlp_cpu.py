@@ -114,6 +114,58 @@ def save_expert_stats(infer_params):
             print(f" !! expert stats not saved ({path}): {e}")
 
 
+_rank = os.environ.get("EXL3_NEMO_RANKED_SWAP","0") == "1"
+
+def _ranked_sweep(reg, budget):
+    """Use the limited transfer budget where it saves the most CPU picks.
+    Pair within each layer, compare expected hits saved per token across layers.
+    Called with the model idle. Reuse the native shape checks and slot installer.
+    """
+    import time
+    started = time.perf_counter()
+    hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.6))
+    floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 1.5))
+    verify = os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY")
+    candidates, maps = [], []
+    for layer, m in enumerate(reg):
+        perm = m._split_map.cpu().clone()
+        maps.append(perm)
+        counts = m._split_hist.tolist()
+        total = sum(counts)
+        if total <= 0:
+            continue
+        threshold = max(4.0, floor * total / m.num_experts)
+        gpu, cpu = [], []
+        for r, slot in enumerate(perm.tolist()):
+            (gpu if slot < m.cpu_split_first else cpu).append((counts[r], r))
+        gpu.sort()
+        cpu.sort(reverse=True)
+        for (low, cold), (high, hot) in zip(gpu, cpu):
+            if high < max(threshold, hyst * max(low, 1.0)):
+                break
+            candidates.append(((high - low) / total, layer, cold, hot))
+    candidates.sort(reverse=True)
+    changed = set()
+    promoted = 0
+    for _, layer, cold, hot in candidates:
+        if reg[layer]._split_swap_experts(cold, hot, maps[layer]):
+            promoted += 1
+            changed.add(layer)
+            if promoted == budget:
+                break
+    for i, m in enumerate(reg):
+        if i in changed:
+            if verify:
+                assert maps[i].sort().values.equal(torch.arange(m.num_experts))
+            m._split_map.copy_(maps[i])
+        # Keep a comparable observation window in every layer even on a full sweep.
+        m._split_hist.mul_(0.5)
+    if os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
+        elapsed = 1000 * (time.perf_counter() - started)
+        print(f" -- Nemo ranked sweep {promoted}/{len(candidates)} in {elapsed:.1f} ms, DMA count {getattr(reg[0].cpu_host, '_nemo_dma_swaps', 0)}", flush=True)
+    return promoted
+
+
 @torch.inference_mode()
 def run_pending_swap_sweeps(infer_params):
     """Run any pending dynamic-placement sweep (see BlockSparseMLP._split_swap_tick). Called
@@ -142,13 +194,16 @@ def run_pending_swap_sweeps(infer_params):
             assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
                 "swap sweep: job ring not drained after all-device sync"
     budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 64))
-    total = 0
-    for m in reg:
-        if budget <= 0:
-            break
-        n = m._split_sweep_layer(budget)
-        budget -= n
-        total += n
+    if _rank and budget > 0 and all(m._split_spares == 0 and m._split_map is not None for m in reg):
+        total = _ranked_sweep(reg, budget)
+    else:
+        total = 0
+        for m in reg:
+            if budget <= 0:
+                break
+            n = m._split_sweep_layer(budget)
+            budget -= n
+            total += n
     if total and os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
         print(f" -- expert swap sweep: {total} swaps", flush = True)
 
@@ -421,6 +476,58 @@ def _split_promote_decide(ps, rows):
 def _split_slot_linears(m, g):
     """(gate or None, up, down) Linear modules of GPU slot g"""
     return ((m.gates[g].inner if m.gated else None), m.ups[g].inner, m.downs[g].inner)
+
+
+
+def _nemo_exchange(m, slot, cpu_slot, hot, cold):
+    """Exchange two idle slots in RAM and VRAM using the native packing and aux updates.
+    Called only by the queue-drained sweep, after its device synchronization. The GPU
+    scratch keeps the old expert until the DMA in each direction has completed.
+    """
+    if (type(m.config).__name__ != "NemoChonkConfig" or m._split_spares or
+        not os.environ.get("EXL3_NEMO_EXCHANGE", "0") == "1"):
+        return False
+    host, layer = m.cpu_host, m.cpu_layer_idx
+    if not host.promote_ready(layer, cpu_slot):
+        return False
+    from types import SimpleNamespace
+    live = _split_slot_linears(m, slot)
+    aux = host.aux[layer]
+    locs = host.layer_auxloc[layer][cpu_slot]
+    spec = host.specs[layer]
+    parts = host._promo_parts(layer, live)
+    if sum(nb for _, _, _, _, nb in parts) != spec["expert_bytes"]:
+        return False
+    device = live[1].trellis.device
+    for li, name, lin, off, nb in parts:
+        t = lin.trellis
+        if t.device != device or not t.is_contiguous() or t.nbytes != nb:
+            return False
+        for j, attr in enumerate(("suh", "svh", "bias")):
+            a = getattr(lin, attr, None)
+            lst = aux.get(attr + "_" + name)
+            b = lst[cpu_slot] if lst is not None else None
+            loc = locs[li][j]
+            if a is None and b is None and loc is None:
+                continue
+            if (a is None or b is None or loc is None or a.nbytes != loc[2]
+                or b.shape != a.shape or b.dtype != a.dtype or not a.is_contiguous()
+                or b.device != device or a.device != device):
+                return False
+    with torch.cuda.device(device), torch.cuda.stream(host.promo_stream(device)):
+        # All clones, the unpack and the reverse transfer use one ordered stream.
+        saved = tuple(None if lin is None else SimpleNamespace(
+            trellis=lin.trellis.clone(), suh=lin.suh.clone(), svh=lin.svh.clone(),
+            bias=lin.bias.clone() if getattr(lin, "bias", None) is not None else None,
+        ) for lin in live)
+        host.promote_expert(layer, cpu_slot, live)
+        host.demote_expert(layer, cpu_slot, saved).synchronize()
+    if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
+        _split_promote_verify(m, dict(kind="p", r=hot, gpu=slot, cpu=cpu_slot))
+        _split_promote_verify(m, dict(kind="d", r=cold, gpu=slot, cpu=cpu_slot))
+    if os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
+        host._nemo_dma_swaps = getattr(host, "_nemo_dma_swaps", 0) + 1
+    return True
 
 
 def _split_promote_verify(m, t):
@@ -1130,10 +1237,11 @@ class BlockSparseMLP_CPU:
         # A placement change is a small numeric step for every touched expert (the same
         # weights compute slightly differently on the two devices), so sweeping mid-stream
         # visibly derails a generation in progress. Mark the sweep pending and let the
-        # generator run it from its queue-drained hook; fall back to sweeping inline only
-        # when badly overdue (raw model.forward drivers with no generator, e.g. perf.py)
+        # generator run it from its queue-drained hook. The dedicated server avoids
+        # device changes mid-generation even on very long replies. Direct model.forward
+        # drivers without the generator can opt back into inline sweeps.
         ip.moe_cpu_swap_pending = True
-        if self._swap_tick_count < 4 * interval:
+        if os.environ.get("EXL3_NEMO_BOUNDARY_SWAP", "0") == "1" or self._swap_tick_count < 4 * interval:
             return
         run_pending_swap_sweeps(ip)
 
@@ -1205,6 +1313,11 @@ class BlockSparseMLP_CPU:
             sh = stc.list_tensors(k_hot)[k_hot + ".trellis"]["shape"]
             if list(sc) != list(sh):
                 return False
+
+        cpu_slot = int(mp[r_hot]) - self.cpu_split_first
+        if _nemo_exchange(self, slot, cpu_slot, r_hot, r_cold):
+            mp[r_cold], mp[r_hot] = int(mp[r_hot]), slot
+            return True
 
         for src_key, dst in pairs:
             dst.trellis.copy_(stc.get_tensor(src_key + ".trellis", dst.trellis.device))

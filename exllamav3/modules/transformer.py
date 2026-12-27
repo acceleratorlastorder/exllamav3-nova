@@ -5,8 +5,15 @@ from ..util.tensor import to2
 from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
-from .hyperconnections import HyperConnection, GatedResidual, hc_flush
+from .hyperconnections import HyperConnection, GatedResidual, hc_flush, WideResidual, _nemo_residual
+if _nemo_residual:
+    from .wide_nemo import supported as _residual3, step3 as _residual_update3
+
 from ..util import profile_opt
+import os
+_fused_decode = os.getenv("EXL3_NEMO_FUSED_DECODE","0") == "1"
+if _fused_decode:
+    from .nemo_decode import short_block
 
 class TransformerBlock(Module):
 
@@ -158,6 +165,12 @@ class TransformerBlock(Module):
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
 
+        if (_fused_decode and self.attn_hc is not None and 1 <= x.shape[1] <= 8
+                and out_dtype in (None,torch.float32)):
+            short = short_block(self, x, params)
+            if short is not None:
+                return short
+
         # Layers whose output state a drafter reads: layer indexes (the first instance), or (layer, instance)
         # pairs on models that run layers more than once
         export_state = params.get("export_state_layers")
@@ -197,6 +210,8 @@ class TransformerBlock(Module):
             hc_mult = (self.attn_hc or self.mlp_hc).hc_mult
             x = x.float().unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
 
+        mixed_post = None
+        mixed_normed = False
         if self.attn:
             if self.attn_hc:
                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
@@ -252,13 +267,42 @@ class TransformerBlock(Module):
             # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
             # pre-attention state via params["residual"] while shared experts read post-attention x)
             alt_resid = None
-            if self.alt_mlp_hc is not None or self.alt_mlp_norm is not None:
+            # Preserve the pre-attention stream read used by the routed experts and the
+            # post-attention read used by the shared MLP. No aliasing on capture paths.
+            if (_nemo_residual and isinstance(self.attn_hc, WideResidual)
+                    and self.mlp is not None and isinstance(self.mlp_hc, WideResidual)
+                    and self.attn_resid_scalar is None and self.attn_post_norm is None
+                    and y_resid_ar is None and "quant_preserve" not in params
+                    and "capture" not in params and "hc_pending" not in params
+                    and _residual3(x, hc_post) and _residual3(x, hc_comb)
+                    and _residual3(x, self.mlp_hc._alpha)
+                    and y.shape == (1, x.shape[1], 3072) and y.is_contiguous()
+                    and y.device == x.device and y.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    and ((self.alt_mlp_hc is None and self.alt_mlp_norm is None)
+                         or (isinstance(self.alt_mlp_hc, WideResidual) and not self.alt_mlp_hc.use_write
+                             and self.alt_mlp_hc.out_dtype in (None, torch.float32)
+                             and _residual3(x, self.alt_mlp_hc._alpha)))):
+                alt = self.alt_mlp_hc._alpha if self.alt_mlp_hc is not None else None
+                from .nova_residual import update_norm
+                fused = update_norm(x, y, hc_post, hc_comb, self.mlp_hc._alpha,
+                                    self.mlp_norm, params, alt, self.alt_mlp_norm)
+                if fused is not None:
+                    alt_resid, mixed_post = fused
+                    mixed_normed = True
+                    del fused
+                else:
+                    r, mixed_post = _residual_update3(x, y, hc_post, hc_comb, alt, self.mlp_hc._alpha)
+                    if r is not None:
+                        alt_resid = (self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+                                     if self.alt_mlp_norm is not None else r.half())
+                    del r
+            elif self.alt_mlp_hc is not None or self.alt_mlp_norm is not None:
                 r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
                 alt_resid = (
                     self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
                     if self.alt_mlp_norm is not None else r.half()
                 )
-            if y_resid_ar is None:
+            if y_resid_ar is None and mixed_post is None:
                 if self.attn_resid_scalar is not None:
                     y *= self.attn_resid_scalar
                 if self.attn_hc:
@@ -275,7 +319,11 @@ class TransformerBlock(Module):
 
         if self.mlp:
             if self.mlp_hc:
-                hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
+                if mixed_post is not None:
+                    hc_post, hc_comb, y, normed = self.mlp_hc._w, self.mlp_hc._gamma, mixed_post, mixed_normed
+                    mixed_post = None
+                else:
+                    hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
                 if self.mlp_norm and not normed:
                     # Normalize from the collapse's own precision (fp32 on the carry path, see
                     # HyperConnection.mix_norm) rather than a half copy of it
@@ -326,7 +374,12 @@ class TransformerBlock(Module):
             if self.mlp_hc:
                 if self.mlp_post_norm:
                     y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
-                x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+                if (_nemo_residual and type(self.mlp_hc) is WideResidual and not export_state
+                        and not self.hc_leave and self.layer_scalar_f is None
+                        and (out_dtype or self.out_dtype) in (None, x.dtype)):
+                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params, defer_wide=True)
+                else:
+                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (

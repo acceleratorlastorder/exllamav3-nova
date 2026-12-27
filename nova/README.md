@@ -1,0 +1,36 @@
+# Nova EXL3 for SM86
+
+Nova is a source fork of [ExLlamaV3 v1.7.6](https://github.com/turboderp-org/exllamav3/tree/v1.7.6) for single-GPU NemoChonk inference. The upstream license and history are retained. The reference hardware is an RTX 3090 with CPU expert offload. The additional kernels target SM86 and are optional.
+
+## Build and test
+
+Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
+
+```bash
+export CUDA_HOME=/usr/local/cuda-12.8 CXX=g++-13
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+bash nova/build.sh
+bash nova/check.sh
+```
+
+The build writes shared libraries into the ignored directory `exllamav3/_nova`. Build on the target machine and keep the checkout first on the Python import path. The checks cover the prompt-copy gate, streamed accumulation, residual normalization, selection order and sparse attention unions. They require an idle SM86 GPU. Compiled binaries, weights and cache files are not distributed here.
+
+## Runtime
+
+In a dedicated shell, run `source nova/sm86.env` before starting the Python inference process. The reference setup uses the 2.12 bpw EXL3 checkpoint, one sequence, 262144 context tokens, 270336 cache tokens, Q4/Q4 KV, FP32 recurrent state, 208 CPU experts per routed layer, 11 CPU worker threads and chunks of 32768 tokens. This is an example for one hardware configuration. Adjust the RAM and VRAM split to suit the host.
+
+For a TabbyAPI frontend with hybrid MTP support, use the following draft settings in the local model configuration.
+
+```yaml
+draft_model:
+  draft_mode: mtp
+  draft_cache_mode: 4,4
+  draft_num_tokens: 4
+  hybrid_draft_tokens: 15
+  dynamic_draft: true
+  draft_confidence: 0.35
+```
+
+The sparse MTP head proposes tokens. The target checks each token using its full vocabulary. A 15-token match in the input can supply the next 15 proposals if the first MTP prediction agrees and the input contains the entire continuation. Image requests use ordinary MTP. The default confidence threshold still applies to serial MTP. The SM86 changes also cover ranked expert exchanges, CPU/GPU overlap, grouped expert transfers, gated delta products, sparse attention, residual updates and activation kernels.
+
+Leave model weights, authentication, serving addresses, system settings and machine-specific measurements outside the repository.

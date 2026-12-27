@@ -430,6 +430,15 @@ class BatchReconLayer:
             assert nd == out_slab.shape[1], "slot scratch width must match the down projection"
             self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float, out = out_slab.view(B, cmax, nd))
             return
+        # Padded batches of streamed 768-wide latent experts. Reuse the offsets
+        # already uploaded for the gather, dropping only the zero-weight padding.
+        if (not DETERMINISTIC and ptrs is not None and not self.gated and nd == ku == 768
+                and kd == nu == 4096 and os.environ.get("EXL3_NOVA_ROWS") == "1"):
+            from .nova_rows import scatter_ok, weighted_rows
+            if scatter_ok(y_ext, out_ext, tok_ext, w_ext, meta, B, cmax):
+                d = self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float)
+                weighted_rows(tok_ext, w_ext, meta, d, out_ext, B, cmax)
+                return
         A = tok_ext.shape[0] - 1
         ar = torch.arange(cmax, device = dev)
         src = meta[1].unsqueeze(1) + ar.unsqueeze(0)

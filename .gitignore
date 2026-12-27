@@ -18,3 +18,22 @@ exllamav3/exllamav3_ext/**/hip_*
 
 # per-machine test model registry overrides (tests/testlib/models.py)
 tests/models.local.yaml
+
+# Local CUDA builds, model data, measurements and credentials
+/exllamav3/_nova/
+*.so
+*.sass
+*.pt
+*.safetensors
+*.gguf
+*.prof
+*.log
+.env
+.env.*
+*.pem
+*.key
+api_tokens.yml
+settings.json
+/nova/local/
+/nova/results/
+.pytest_cache/

@@ -912,6 +912,35 @@ def qsa_union_bm(
     return 32 if (n_q_heads // n_kv_heads) <= 4 else 64
 
 
+# Joint uses the CUDA union only for identity-mapped, dequantized DSA windows.
+_join_enabled = os.environ.get("EXL3_NEMO_UNION") == "1"
+if _join_enabled:
+    import ctypes as _c
+    from pathlib import Path as _Path
+    _join = _c.CDLL(str(_Path(__file__).resolve().parents[2] / "_nova/union.so")).build_union_grouped
+    _join.argtypes = [_c.c_void_p] + [_c.c_int] * 4 + [_c.c_void_p] * 4
+    _join.restype = _c.c_int
+
+_join_seen = set()
+
+
+def _join_dsa(pool_idx, pos0, max_u, group):
+    rows, dev = pool_idx.shape[0], pool_idx.device
+    groups = (rows + group - 1) // group
+    block = torch.empty((groups, max_u), dtype = torch.int32, device = dev)
+    mask = torch.empty((groups, max_u), dtype = torch.uint8, device = dev)
+    length = torch.empty((groups,), dtype = torch.int32, device = dev)
+    with torch.cuda.device(dev):
+        err = _join(pool_idx.data_ptr(), rows, pos0, max_u, group, block.data_ptr(),
+                    mask.data_ptr(), length.data_ptr(), torch.cuda.current_stream(dev).cuda_stream)
+        if err:
+            raise RuntimeError("Nemo DSA union failed: " + str(err))
+    if group not in _join_seen:
+        print("Nemo SM86 active | CUDA attention union |", group, "queries", flush=True)
+        _join_seen.add(group)
+    return block, mask, length
+
+
 def qsa_sparse_attend_union(
     q: torch.Tensor,               # (R, n_q_heads, head_dim) fp16 contiguous
     k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
@@ -927,6 +956,7 @@ def qsa_sparse_attend_union(
     qc: tuple | None = None,
     n_kv_heads: int | None = None,
     stage_unique: bool = False,
+    identity_window: bool = False,
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows.
     qc: optional (k_scales, v_scales, k_bits, v_bits) for online dequantization of packed pages."""
@@ -1024,29 +1054,41 @@ def qsa_sparse_attend_union(
             L = G * (k_sel + 1)
             max_u = triton.cdiv(max(1, min(nb, L)), 4) * 4
 
-            keys = torch.empty((n_groups, L), dtype = torch.int32, device = dev)
-            union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-            union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-            union_masks_i32 = torch.zeros((n_groups, max_u // 4), dtype = torch.int32, device = dev)
-            union_masks = union_masks_i32.view(torch.uint8)
-            union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
+            # The 1.7.6 autotuner tries BM=32 and BM=64. Use its group size for each candidate.
+            fast_join = (_join_enabled and identity_window and not stage_unique
+                         and paged and qc is None and cr == 1 and H == 16 and hd == 256
+                         and kvh == 1 and G in (2, 4) and k_sel == 2048 and kp_pool == 2048
+                         and pool_idx.dtype == torch.int32 and pool_idx.is_contiguous()
+                         and pool_idx.device == dev and pool_idx.shape[0] == R
+                         and 256 <= R <= 65536 and 0 <= pos0 and pos0 + R <= 262144
+                         and pos0 + R <= kv_rows and torch.cuda.get_device_capability(dev) == (8, 6))
+            if fast_join:
+                union_phys, union_masks, union_len = _join_dsa(pool_idx, pos0, max_u, G)
+                union_blks = union_phys
+            else:
+                keys = torch.empty((n_groups, L), dtype = torch.int32, device = dev)
+                union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+                union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+                union_masks_i32 = torch.zeros((n_groups, max_u // 4), dtype = torch.int32, device = dev)
+                union_masks = union_masks_i32.view(torch.uint8)
+                union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
-            _qsa_union_pack_kernel[(n_groups, G)](
-                pool_idx, keys, R, pos0, nb,
-                K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
-                num_warps = 4,
-            )
-            sorted_keys = torch.sort(keys, dim = 1).values
-            del keys
-            do_mark = mark_any and staged[0] is None
-            any_blk = torch.zeros((nb,), dtype = torch.uint8, device = dev) if do_mark else union_len
-            _qsa_union_dedup_kernel[(n_groups,)](
-                sorted_keys, bt_arg, union_phys, union_blks, union_masks_i32, union_len, any_blk,
-                max_u, L = L, CR = cr, page_size = ps, PAGED = 1 if paged else 0,
-                MARK_ANY = 1 if do_mark else 0, BC = 512,
-                num_warps = 4,
-            )
-            del sorted_keys
+                _qsa_union_pack_kernel[(n_groups, G)](
+                    pool_idx, keys, R, pos0, nb,
+                    K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
+                    num_warps = 4,
+                )
+                sorted_keys = torch.sort(keys, dim = 1).values
+                del keys
+                do_mark = mark_any and staged[0] is None
+                any_blk = torch.zeros((nb,), dtype = torch.uint8, device = dev) if do_mark else union_len
+                _qsa_union_dedup_kernel[(n_groups,)](
+                    sorted_keys, bt_arg, union_phys, union_blks, union_masks_i32, union_len, any_blk,
+                    max_u, L = L, CR = cr, page_size = ps, PAGED = 1 if paged else 0,
+                    MARK_ANY = 1 if do_mark else 0, BC = 512,
+                    num_warps = 4,
+                )
+                del sorted_keys
             k_use, v_use, ks_use, vs_use, kv_rows_use = k, v, k_scales, v_scales, kv_rows
             if mark_any:
                 # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by

@@ -32,6 +32,7 @@ _gate_dtype = torch.float if os.environ.get("EXL3_GDN_GATE_FP32", "1") != "0" el
 _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
 # Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
 # on large chunks (e.g. 32k -> 8x4k); 0 disables
+_nemo_gdp = os.environ.get("EXL3_NEMO_GDP") == "1"
 _gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
@@ -1785,22 +1786,36 @@ class GatedDeltaNet(Module):
             incremental = bool(spec_step),
         )
         qkv_tuple = None
+        compact_gdp = False
         if self.num_householder > 1:
             P = self.num_householder
             T_exp = seqlen * P
             if not save_history and T_exp >= self.num_v_heads and not self.kda:
-                # Chunked FLA prefill path: expand directly into contiguous (q, k, v) tensors,
-                # avoiding the packed mixed_qkv cat + split round-trip
-                q_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
-                k_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
-                v_exp = torch.empty((bsz, T_exp, self.num_v_heads, self.v_head_dim), dtype = torch.bfloat16, device = self.device)
-                ext.gdp_expand_qkv(
-                    mixed_qkv, q_exp, k_exp, v_exp,
-                    self.num_k_heads, self.num_v_heads, self.k_head_dim, self.v_head_dim, P,
-                )
-                del mixed_qkv
-                mixed_qkv = None
-                qkv_tuple = (q_exp, k_exp, v_exp)
+                compact_gdp = (
+                    _nemo_gdp and P == 3 and bsz == 1 and 256 <= seqlen <= 4096
+                    and self.num_k_heads == self.num_v_heads == 24
+                    and self.k_head_dim == 128 and self.v_head_dim == 64
+                    and not scan_history and mixed_qkv.shape == (1, seqlen, 16896)
+                    and mixed_qkv.is_cuda and mixed_qkv.dtype == torch.bfloat16
+                    and mixed_qkv.is_contiguous()
+                    and torch.cuda.get_device_capability(mixed_qkv.device) == (8, 6))
+                if compact_gdp:
+                    from .nemo_gdp import unpack
+                    qkv_tuple = unpack(mixed_qkv)
+                    mixed_qkv = None
+                else:
+                    # Chunked FLA prefill path: expand directly into contiguous (q, k, v) tensors,
+                    # avoiding the packed mixed_qkv cat + split round-trip
+                    q_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
+                    k_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
+                    v_exp = torch.empty((bsz, T_exp, self.num_v_heads, self.v_head_dim), dtype = torch.bfloat16, device = self.device)
+                    ext.gdp_expand_qkv(
+                        mixed_qkv, q_exp, k_exp, v_exp,
+                        self.num_k_heads, self.num_v_heads, self.k_head_dim, self.v_head_dim, P,
+                    )
+                    del mixed_qkv
+                    mixed_qkv = None
+                    qkv_tuple = (q_exp, k_exp, v_exp)
             else:
                 conv_exp = staged_conv if save_history else torch.empty(
                     (bsz, T_exp, self.step_qkv_dim), dtype = torch.bfloat16, device = self.device,
@@ -1832,9 +1847,10 @@ class GatedDeltaNet(Module):
             params = params,
             channelwise_g = self.kda,
             qkv_tuple = qkv_tuple,
+            compact_gdp = compact_gdp,
         )
         del mixed_qkv, qkv_tuple, beta, g
-        if self.num_householder > 1:
+        if self.num_householder > 1 and not compact_gdp:
             core_attn_out = core_attn_out[:, self.num_householder - 1 :: self.num_householder].contiguous()
 
         # Norm (gated_rms_norm accepts bf16 or fp32 gate directly)

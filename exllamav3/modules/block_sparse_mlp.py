@@ -1395,7 +1395,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self,
         x: torch.Tensor,
         params: dict,
-        out_dtype: torch.dtype | None = None
+        out_dtype: torch.dtype | None = None,
+        *, prepare_shared = None
     ) -> torch.Tensor:
 
         if self.alt_residual_channel:
@@ -1547,6 +1548,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 )
             if not params.get("autosplit_measure"):
                 cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+
+        # NemoChonk shortcut MoE. Routed branches depend on the pre-attention
+        # residual, shared experts on the updated residual. While the CPU computes
+        # its own partial, run attention and prepare the shared expert input.
+        if prepare_shared is not None:
+            try:
+                x = prepare_shared()
+            except BaseException:
+                if cpu_pending is not None:
+                    scratch = self.experts_cfg.out_bszn[:bsz].view(eshape)
+                    self.cpu_split_combine(scratch, cpu_partial, cpu_pending, eshape)
+                raise
 
         fhs_ext = None
         if self.cpu_offload:
