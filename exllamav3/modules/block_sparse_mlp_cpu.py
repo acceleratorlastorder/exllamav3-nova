@@ -194,7 +194,12 @@ def run_pending_swap_sweeps(infer_params):
             assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
                 "swap sweep: job ring not drained after all-device sync"
     budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 64))
-    if _rank and budget > 0 and all(m._split_spares == 0 and m._split_map is not None for m in reg):
+    # Custom split modules may only implement the standard per-layer sweep.
+    if _rank and budget > 0 and all(
+        getattr(m, "_split_spares", None) == 0 and getattr(m, "_split_map", None) is not None
+        and getattr(m, "_split_hist", None) is not None and hasattr(m, "_split_swap_experts")
+        for m in reg
+    ):
         total = _ranked_sweep(reg, budget)
     else:
         total = 0
