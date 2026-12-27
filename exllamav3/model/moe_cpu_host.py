@@ -12,6 +12,7 @@ from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
 from ..util.memory import check_host_memory, windows_memory_status
+from .nova_prefill import stream_threshold
 from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
                               apply_process_affinity, process_cpus,
                               set_host_torch_threads_cap, sync_host_torch_threads)
@@ -1143,6 +1144,10 @@ class MoeCpuHost:
         self.num_wslots = TUNING.num_wslots
         self.wslot_size = TUNING.wslot_size
         self.stream_t = TUNING.stream_t
+        self.nova_prefill = (
+            os.environ.get("EXL3_NOVA_PREFILL") == "1" and comp == "text"
+            and type(config).__name__ == "NemoChonkConfig" and not TUNING.stream_t_explicit
+        )
         self.stream_min_rows = TUNING.stream_min_rows
         self.batch_experts = TUNING.batch_experts
         self.wseq = 0
@@ -1920,6 +1925,10 @@ class MoeCpuHost:
             # stream writes into it, so its first write is ordered after that stream (the
             # allocator may have recycled a block whose last user is still queued there)
             st["copy_stream"].wait_stream(torch.cuda.current_stream())
+        st["nova_prefill"] = (
+            getattr(self, "nova_prefill", False) and self.pinned and torch.version.hip is None
+            and torch.cuda.get_device_capability(device) == (8, 6)
+        )
         if TUNING.stream_t_explicit:
             st["stream_t"] = self.stream_t
         else:
@@ -2285,7 +2294,10 @@ class MoeCpuHost:
                 counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
                 counts1_h = counts1.tolist()
                 neg, counts_h = counts1_h[0], counts1_h[1:]
-            streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            threshold = st["stream_t"]
+            if st.get("nova_prefill") and not torch.are_deterministic_algorithms_enabled():
+                threshold = stream_threshold(rows, threshold)
+            streamed = [e for e in range(E) if counts_h[e] >= threshold]
             total_cpu = sum(counts_h)
             n_str = sum(counts_h[e] for e in streamed)
             if TUNING.stream_debug:

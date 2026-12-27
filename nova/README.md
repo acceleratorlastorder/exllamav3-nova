@@ -46,3 +46,7 @@ python3 exllamav3/generator/nova_draft.py off
 ```
 
 The switch is read once for each newly queued text request. It persists in the user's XDG configuration directory. Each job starts with a cap of four serial MTP tokens. Every eight rounds the controller uses acceptance and measured cost per output token to adjust the cap between one and twelve. The 15-token copy path is independent. Benefits vary by task. The stock four-token limit remains the recommended starting point.
+
+## Short prefill experiment
+
+Use `EXL3_NOVA_PREFILL=1` to test the measured expert-streaming crossover. It is off by default. The setting only applies to the main NemoChonk component with a pinned CPU expert arena on SM86. A manually configured `EXL3_MOE_STREAM_T` takes precedence. The scheduler keeps the bandwidth probe and caps its result at 4 for 32–64 rows, 6 for 65–128 rows and 8 for 129–4096 rows. Other sizes keep the original policy. Row counts refer to individual prefill passes, which can include a 255-row final pass. Moving an expert between CPU and GPU can change rounding. Deterministic PyTorch runs retain the original policy.
