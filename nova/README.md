@@ -71,6 +71,25 @@ With `EXL3_NOVA_PREFILL=1`, the following paths are available.
 
 A manually configured `EXL3_MOE_STREAM_T` disables both expert scheduling changes. The new kernel and scheduling paths are skipped in PyTorch deterministic mode. The CPU queue length is independent of these checks.
 
+## Optional verification graphs on SM86
+
+After [building the companion kernels](#build-and-test), start the inference process in a dedicated shell with these settings.
+
+```bash
+source nova/sm86.env
+export EXL3_NOVA_PREFILL=1 EXL3_MOE_CPU_SLOTS=8
+export EXL3_NOVA_VERIFY=1
+```
+
+Only the last line enables the verification experiment. The preceding line reproduces the prefill settings in the [RTX 3090 measurements](VERIFY.md). The verification switch is off by default and independent of long-run placement and adaptive drafting. Unset it and restart to go back to the usual Nova path.
+
+The feature requires the fused NemoChonk decoder, CPU overlap, and swaps between requests. `EXL3_GRAPHS=0` disables the experiment. It targets one sequence with 2–5 rows in a speculative verification pass, corresponding to one target token plus 1–4 draft tokens. Prefill, single-row generation, the 15-token prompt-copy proposal and deterministic mode retain their existing paths.
+
+* On compatible CPU-split layers, three CUDA graphs replay routing and the input projection, GPU experts, then the final projection and addition. CPU submission and collection happen on every pass, as do attention and recurrent updates. Captures warm up once per width. An adapter change or a cleared tensor cache invalidates the layer plans. The first CUDA stream owns the workspace. Other streams take the ordinary path.
+* On compatible attention-only layers, a CUDA kernel combines the residual read and RMS normalization. Rebuild the Nova libraries for this part. A checkout with an older `early.so` can use the graphs alone. Look for the startup messages containing `CUDA verification graphs` and `fused attention-only verification` during generation.
+
+The graphs reserve GPU memory and take time to capture. Compare cold and warmed sessions separately. For a focused check after the build, use `EXL3_NOVA_VERIFY=1 python3 nova/checks/check_verify.py` with the source environment above.
+
 ## Long-run expert placement experiment
 
 Nova adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.

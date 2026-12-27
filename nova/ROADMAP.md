@@ -12,6 +12,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | Multi-token CUDA routing | `EXL3_NOVA_ROUTER=1` | Keep optional. The projection improved in isolation. Overall generation throughput barely changed. |
 | Additional MTP checkpoint | `EXL3_NOVA_MTP_BOUNDARY=1` | Useful for repeated long prompts exactly one token past a page boundary. Budget another checkpoint and a slower first pass. |
 | [Long-run expert placement](PLACEMENT.md) | `EXL3_NOVA_LONG_RUN=1` | Keep off by default. On NemoChonk, fewer expert transfers did not consistently reduce total request time. |
+| [Verification graphs](VERIFY.md) | `EXL3_NOVA_VERIFY=1` | Optional on SM86. Generation improved 7.6% in 24 ordinary request pairs and 6.2% in 44 matched replays. Peak VRAM increased by 82–86 MiB in replay. |
 
 ## Fresh 32K prefill
 
