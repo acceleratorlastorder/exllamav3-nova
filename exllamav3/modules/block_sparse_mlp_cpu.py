@@ -123,7 +123,10 @@ _long_run = os.environ.get("EXL3_NOVA_LONG_RUN") == "1"
 
 
 def _use_long_run(module):
+    # A long-running response can otherwise trigger inline placement changes.
+    # Keep the legacy profile and ranking unless swaps are confined to idle periods.
     return (_long_run and _rank and module._split_dynamic and not module._split_spares
+            and os.environ.get("EXL3_NEMO_BOUNDARY_SWAP") == "1"
             and type(module.config).__name__ == "NemoChonkConfig"
             and getattr(module.config.infer_params, "moe_cpu_component", "text") == "text"
             and not torch.are_deterministic_algorithms_enabled())

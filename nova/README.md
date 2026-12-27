@@ -73,7 +73,7 @@ A manually configured `EXL3_MOE_STREAM_T` disables both expert scheduling change
 
 ## Long-run expert placement experiment
 
-The `experiment/long-run-placement` branch adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.
+Nova adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.
 
 ```bash
 source nova/sm86.env
@@ -81,7 +81,15 @@ export EXL3_NOVA_PREFILL=1 EXL3_MOE_CPU_SLOTS=8
 export EXL3_NOVA_LONG_RUN=1
 ```
 
-This applies to dynamically placed NemoChonk text experts with ranked swaps enabled, zero promotion slots and deterministic mode disabled. Standard Nova transfers and per-layer allocations stay in place. At a sweep, the ranking uses 70% long-run routing share and 30% recent share. The long-run total decays by 1% per sweep. Only new hits are added, including when a save occurs between sweeps. The recent counters still halve at each sweep. A replacement must clear the configured ratio and floor as well as a three-standard-deviation margin. The long-run defaults for `EXL3_MOE_CPU_SWAP_HYST` and `EXL3_MOE_CPU_SWAP_FLOOR` are 1.2 and 1.0. The stock Nova settings keep the limit at 96 exchanges per sweep.
+Nova checks eligibility when loading a layer. The long-run policy requires all of the following.
+
+* The process started with `EXL3_NOVA_LONG_RUN=1`. Unset, zero and other values leave the policy off.
+* The layer is a dynamically placed NemoChonk text layer with no spare promotion slots. PyTorch deterministic mode is off.
+* Ranked swaps and queue-drained swaps are both enabled. The SM86 settings supply `EXL3_NEMO_RANKED_SWAP=1` and `EXL3_NEMO_BOUNDARY_SWAP=1`, which keeps transfers between requests.
+
+Ineligible layers keep their existing behavior. These checks protect the placement and cache paths. They cannot predict draft acceptance for an individual reply.
+
+Standard Nova transfers and per-layer allocations stay in place. At a sweep, the ranking uses 70% long-run routing share and 30% recent share. The long-run total decays by 1% per sweep. Only new hits are added, including when a save occurs between sweeps. The recent counters still halve at each sweep. A replacement must clear the configured ratio and floor as well as a three-standard-deviation margin. The long-run defaults for `EXL3_MOE_CPU_SWAP_HYST` and `EXL3_MOE_CPU_SWAP_FLOOR` are 1.2 and 1.0. The stock Nova settings keep the limit at 96 exchanges per sweep.
 
 Each layer starts from its saved `expert_stats/nova-long` entry, falling back to its regular entry on first use. Explicit `EXL3_MOE_CPU_SPLIT_STATS` input still takes precedence. The usual model-specific filename and checkpoint ordering are preserved. Unset `EXL3_NOVA_LONG_RUN` and restart to use the regular placement history again. To start with isolated copies, set `XDG_CACHE_HOME` before launch. This also affects other caches.
 

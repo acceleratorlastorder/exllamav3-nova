@@ -11,6 +11,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | Prefill | `EXL3_NOVA_PREFILL=1` | Includes short-pass scheduling, fused GDP input processing and transfer ordering for long prompts. |
 | Multi-token CUDA routing | `EXL3_NOVA_ROUTER=1` | Keep optional. The projection improved in isolation. Overall generation throughput barely changed. |
 | Additional MTP checkpoint | `EXL3_NOVA_MTP_BOUNDARY=1` | Useful for repeated long prompts exactly one token past a page boundary. Budget another checkpoint and a slower first pass. |
+| [Long-run expert placement](PLACEMENT.md) | `EXL3_NOVA_LONG_RUN=1` | Keep off by default. On NemoChonk, fewer expert transfers did not consistently reduce total request time. |
 
 ## Fresh 32K prefill
 
@@ -92,7 +93,7 @@ For `nova-v1.7.6.1`, the isolated model run with the scheduler and CUDA router p
 | `experiment/dense-tail` | The direct CPU path tied or lost to the simpler scheduler at the tested lengths. Leave it separate. |
 | `experiment/router` | The custom warp reduction lost to the native projection. Keep it as a kernel benchmark. |
 | `experiment/mtp-boundary` | Included in this release as an option. Measure eviction pressure on long multi-turn sessions before considering a default. |
-| `experiment/expert-history` | Unit tests cover decay, placement changes and profile isolation. Compare CPU hits, swap traffic and generation latency on alternating coding and prose sessions. |
+| `experiment/expert-history` | The session-only prototype was compared in [routing replays](PLACEMENT.md). The separate long-run policy is available with an explicit opt-in. |
 | `experiment/split-k` | Standalone SM86 CUDA checks passed for every last-block position at 2–32 slices and 64 repeat launches at each of seven split counts. Rebuild the native extension separately and measure complete model reproducibility and speed. |
 
 The next cache step is to evaluate partial-page reuse only when target state, draft state, hidden carry and KV all agree at the same position. Keep the salted full-page implementation as the reference. Measure fresh and cached latency separately and track both the median and slowest requests.

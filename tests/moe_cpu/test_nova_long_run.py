@@ -87,11 +87,17 @@ def test_scope(monkeypatch):
     cfg.infer_params = SimpleNamespace(moe_cpu_component="text")
     layer = SimpleNamespace(config=cfg, _split_dynamic=True, _split_spares=0)
     monkeypatch.setattr(cpu, "_rank", True)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    monkeypatch.setenv("EXL3_NEMO_BOUNDARY_SWAP", "1")
     monkeypatch.setattr(cpu, "_long_run", False)
     assert not cpu._use_long_run(layer)
     monkeypatch.setattr(cpu, "_long_run", True)
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
     assert cpu._use_long_run(layer)
+    with monkeypatch.context() as patch:
+        patch.delenv("EXL3_NEMO_BOUNDARY_SWAP", raising=False)
+        assert not cpu._use_long_run(layer)
+        patch.setenv("EXL3_NEMO_BOUNDARY_SWAP", "0")
+        assert not cpu._use_long_run(layer)
     for obj, attr, value in [(layer, "_split_dynamic", False), (layer, "_split_spares", 4),
                             (cfg.infer_params, "moe_cpu_component", "draft"),
                             (layer, "config", SimpleNamespace()), (cpu, "_rank", False),

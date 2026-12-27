@@ -1,6 +1,6 @@
 # Long-run expert placement on the RTX 3090
 
-**Keep the standard Nova ranking as the default.** The optional change put more of the frequently selected experts in VRAM after a restart. It cut transfers substantially. The measured workload took about the same time with either policy. This is an experimental branch built on Nova v1.7.6.2.
+**Keep the standard Nova ranking as the default.** The optional change put more of the frequently selected experts in VRAM after a restart. It cut transfers substantially. The measured workload took about the same time with either policy. The optional code is part of the Nova branch after the v1.7.6.2 tag.
 
 On the 12 paired fresh 32K requests, expert exchanges fell from 313 to 14. Both sets of requests took 88.47 seconds in total. After a restart, 9 of 12 new requests finished sooner with long-run placement. Across the full restart set, 4,608 generated tokens took 50.58 seconds including prefill with the baseline and 50.84 seconds with the candidate.
 
