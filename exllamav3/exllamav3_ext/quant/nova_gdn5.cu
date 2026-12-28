@@ -4,6 +4,7 @@
 #include <cooperative_groups.h>
 #include <ATen/cuda/CUDAContext.h>
 #include "nova_gdn5.cuh"
+#include "nova_gdp_filter.cuh"
 #include "../util.h"
 #include "../util.cuh"
 #include "../graph.cuh"
@@ -11,66 +12,10 @@
 #include "exl3_gemm_inner.cuh"
 
 namespace {
-using bf = __nv_bfloat16;
 constexpr int rows = 5, width = 3072, slice = 1536, slices = 12;
-constexpr int raw = 16896, step = 7680, blocks = 6, threads = 256;
+constexpr int blocks = 6, threads = 256;
 static_assert(blocks * threads == slice);
 constexpr int shared_bytes = exl3_gemm_smem_bytes(16, 16, 512, 4, 3, 6, false, false);
-
-// One thread owns one channel of the causal window. Emit the three GDP
-// steps directly, including the two leading zero queries at every token.
-__device__ __forceinline__ void filter5(
-    const float* data, int stride, int d, bf* state, const int* slots,
-    const bf* weight, const bf* bias, bf* out, int state_size, bool history)
-{
-    const int slot = slots[0];
-    bf* h = state + ((size_t) slot * raw + d) * state_size;
-    const float b = bias ? __bfloat162float(bias[d]) : 0.f;
-    float w[4], vals[9];
-    #pragma unroll
-    for (int i = 0; i < 4; i++)
-    {
-        w[i] = __bfloat162float(weight[4 * d + i]);
-        vals[i] = __bfloat162float(h[i]);
-    }
-    #pragma unroll
-    for (int r = 0; r < rows; r++) vals[4 + r] = data[r * stride];
-
-    const bool q = d < 3072;
-    const bool k = d < 12288;
-    const int col = k ? d - 3072 : d - 12288;
-    const int head = k ? col / 128 : col / 64;
-    const int offset = q ? 2 * step + d :
-        (head % 3) * step + (k ? 3072 + (head / 3) * 128 + (col % 128)
-                              : 6144 + (head / 3) * 64 + (col % 64));
-    #pragma unroll
-    for (int r = 0; r < rows; r++)
-    {
-        float sum = b;
-        #pragma unroll
-        for (int i = 0; i < 4; i++) sum = fmaf(w[i], vals[1 + r + i], sum);
-        const int base = r * 3 * step;
-        if (q)
-        {
-            out[base + d] = __float2bfloat16_rn(0.f);
-            out[base + step + d] = __float2bfloat16_rn(0.f);
-        }
-        out[base + offset] = __float2bfloat16_rn(sum * (1.f / (1.f + __expf(-sum))));
-    }
-    // With history keep the suffix of [old four, new five] at the right
-    // edge, so rollback to any accepted prefix sees the same state.
-    if (history)
-    {
-        #pragma unroll
-        for (int i = 0; i < 9; ++i)
-            if (state_size >= 9 - i) h[state_size - 9 + i] = __float2bfloat16_rn(vals[i]);
-    }
-    else
-    {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) h[i] = __float2bfloat16_rn(vals[5 + i]);
-    }
-}
 
 __global__ __launch_bounds__(threads) void nova_gdn5_kernel(
     const half* x, bf* state, const int* slots,
@@ -114,8 +59,8 @@ __global__ __launch_bounds__(threads) void nova_gdn5_kernel(
     __syncthreads();
     const int d = offsets[z];
     if (d >= 0)
-        filter5(c + base + threadIdx.x, stride, d + base + threadIdx.x, state, slots,
-                weight, bias, expanded, state_size, history);
+        nova_gdp_filter<rows>(c + base + threadIdx.x, stride, d + base + threadIdx.x, state, slots,
+                              weight, bias, expanded, state_size, history);
 }
 } // namespace
 

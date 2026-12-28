@@ -21,6 +21,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [Calibrated placement](TAIL.md) | `EXL3_NOVA_BALANCE=tail` | Experimental, off by default. The gap result reversed with run order. Compared with frequency placement, generation changed -0.24% on matched replay, +0.42% on ordinary requests and -2.61% on the extra 20 prompts. |
 | [Five-row Gated DeltaNet](GDN5.md) | `EXL3_NOVA_GDN5=1` | Optional native SM86 kernel. Four-draft target time fell 2.76%. Generation changed +0.49% on matched replay, +0.02% on ordinary requests and -1.05% on 20 extra prompts. |
 | [Compact recurrent scan](SCAN.md) | `EXL3_NOVA_SCAN=1` | Optional native SM86 kernel. Scan and copy time fell 68.0%. Generation changed +2.56% on 44 matched replays and +2.25% on 64 ordinary requests. |
+| [Direct QKVZ projection](QKVZ.md) | `EXL3_NOVA_QKVZ=1` | Optional native SM86 kernel. GPU time for projection and expansion changed -8.5% at one to three drafts. Generation changed +0.99% in 44 fixed replays and +0.53% in 64 ordinary pairs. |
 
 ## Fresh 32K prefill
 

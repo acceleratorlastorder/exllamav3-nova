@@ -1,8 +1,11 @@
 #if !defined(USE_ROCM)
+#include <ATen/cuda/CUDAContext.h>
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include "exl3_gemv_fp32.cuh"
+#include "nova_gdn5.cuh"
+#include "nova_gdp_filter.cuh"
 #include "coop_autotune.cuh"
 #include "exl3_devctx.cuh"
 #include "bits_k.cuh"
@@ -354,7 +357,7 @@ __device__ __forceinline__ void mul1_tile_step_m
     }
 }
 
-template <int bits, int M>
+template <int bits, int M, int loop_unroll = 1>
 __device__ __forceinline__ void gemv_pair_accum_m
 (
     const uint32_t* __restrict__ bp,
@@ -389,6 +392,7 @@ __device__ __forceinline__ void gemv_pair_accum_m
         ia0[m] = 0.0f; ia1[m] = 0.0f; ib0[m] = 0.0f; ib1[m] = 0.0f;
     }
 
+    #pragma unroll loop_unroll
     for (int kb = 0; kb < nrows; ++kb)
     {
         cp_async_wait<D_PIPE - 2>();
@@ -2353,6 +2357,8 @@ static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K,
 }
 
 }  // namespace exl3_gemv_fp32_ns
+
+#include "nova_qkvz.cuh"
 
 bool exl3_gemv_fp32_get_candidate
 (

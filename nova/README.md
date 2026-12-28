@@ -161,6 +161,23 @@ Start the inference process from that environment. Look for `compact GDP scan | 
 * This switch works independently of the five-row projection kernel and of the expert placement policy. It leaves prompt prefill kernels, speculative acceptance and replay of the accepted prefix unchanged.
 * The synthetic check compares every state slot and the retained outputs against the native scan, including CUDA graph replay with changing pointers. `EXL3_NOVA_SCAN=1 bash nova/check.sh` runs both settings as part of the Nova checks.
 
+## Optional direct QKVZ projection
+
+The [direct projection](QKVZ.md) specializes NemoChonk verification with one to three proposed tokens plus the current token. The kernel produces the same Z activations and writes convolved Q, K and V directly into the expanded input for the recurrent scan. It avoids one kernel launch per eligible layer.
+
+The feature defaults to off. Rebuild the **native extension** using the [private build instructions](#optional-avx2-expert-kernel-on-linux) and set `PYTHONPATH` as shown there. The companion build is separate. The test compares fresh processes with the switch off and on.
+
+```bash
+python3 nova/checks/check_qkvz.py
+export EXL3_NOVA_QKVZ=1
+```
+
+Start the inference process in this environment. The first eligible call logs `direct GDP projection | 2-4 rows`. Unset `EXL3_NOVA_QKVZ` and restart to roll back. The switch is independent of `EXL3_NOVA_SCAN` and `EXL3_NOVA_GDN5`.
+
+* The direct path requires SM86, one sequence, 2–4 rows, six-bit mul1 input projections in the NemoChonk slice layout, 3,072 input channels, three Householder updates and a four-tap convolution. It uses the existing FP32 GEMV workspace and requires the original K partition count for each shape.
+* Active adapters, other layouts, other row counts and unsupported hardware continue through the existing dispatcher. Setting `EXL3_GDN_FUSE_CONV=0` or `EXL3_FP32_GEMV=0` also disables the new path.
+* `EXL3_NOVA_QKVZ=1 bash nova/check.sh` includes the comparison in the Nova suite. The projection check targets the 82-SM RTX 3090 schedule. It compares the expanded QKV, Z, convolution ring, recurrent state and normalized activations bit for bit. The subsequent output matrix multiplication is checked separately.
+
 ## Optional GPU expert allocation by layer
 
 With the [verification settings above](#optional-verification-graphs-on-sm86), set `EXL3_NOVA_BALANCE=1` before loading the model. This experiment redistributes the configured total number of GPU expert slots across the 28 routed layers of NemoChonk. A complete saved routing history is required. It uses the same ranked exchanges between requests. The allocation itself changes only when loading the model.

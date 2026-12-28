@@ -21,6 +21,9 @@ if [[ "${EXL3_NOVA_SCAN:-0}" == 1 ]]; then
     EXL3_NOVA_SCAN=0 "$python" nova/checks/check_scan.py
     "$python" nova/checks/check_scan.py
 fi
+if [[ "${EXL3_NOVA_QKVZ:-0}" == 1 ]]; then
+    "$python" nova/checks/check_qkvz.py
+fi
 nvcc="${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}"
 if [[ ! -x "$nvcc" ]]; then nvcc=$(command -v nvcc); fi
 flags=(-arch=sm_86 -O3 -std=c++17)
