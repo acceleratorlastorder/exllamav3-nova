@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Callable
 import gc
+import os
 import torch
 from .config import Config
 from ..util import parse_int_list
@@ -687,6 +688,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         # duration of the load: they cannot become garbage because of it, and without the freeze
         # every automatic collection during the load, and the collection in free_mem() below, walks
         # them all over again. Skipped when the caller keeps its own frozen set
+        balanced = ()
         freeze = gc.get_freeze_count() == 0
         if freeze:
             gc.freeze()
@@ -724,6 +726,9 @@ class Model(Model_TPMixin, Model_LSMixin):
             ):
                 from .moe_cpu_host import MoeCpuHost
                 MoeCpuHost.for_config(self.config)._spawn()
+                if cpu_split and os.environ.get("EXL3_NOVA_BALANCE") == "1":
+                    from ..modules.nova_balance import prepare
+                    balanced = prepare(self, cpu_split)
 
             # Load to single device
             if device is not None:
@@ -863,6 +868,8 @@ class Model(Model_TPMixin, Model_LSMixin):
                 )
                 draft_model._mark_caches_initialized()
         finally:
+            for m in balanced:
+                del m._nova_balance
             self._shutdown_idle_moe_cpu_host()
             if freeze:
                 gc.unfreeze()

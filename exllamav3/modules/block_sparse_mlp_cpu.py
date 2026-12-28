@@ -1121,6 +1121,9 @@ class BlockSparseMLP_CPU:
         """
         stc = self.config.stc
         cpu = torch.device("cpu")
+        plan = getattr(self, "_nova_balance", None)
+        if plan is not None:
+            split_k, planned_counts = plan
         first = self.num_experts - split_k
 
         # Same eligibility probes as the whole-layer path, on the tail experts
@@ -1183,7 +1186,9 @@ class BlockSparseMLP_CPU:
         # the first token and the worker the rare ones; the dynamic map then starts from there
         long_run = _use_long_run(self)
         counts = None
-        if not self.tid2eid_key:
+        if plan is not None:
+            counts = planned_counts
+        elif not self.tid2eid_key:
             stats_path = os.environ.get("EXL3_MOE_CPU_SPLIT_STATS")
             if stats_path:
                 import json
