@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import weakref
 import torch
 
@@ -11,6 +12,10 @@ from ..modules.attn import prepare_for_attn
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .nemochonk import NemoChonkConfig
+
+
+_draft_graphs = (os.environ.get("EXL3_NOVA_DRAFT_GRAPH") == "1"
+                 and not os.environ.get("EXL3_GRAPHS", "1").startswith("0"))
 
 
 class NemoChonkMTPModel(Model):
@@ -86,6 +91,7 @@ class NemoChonkMTPModel(Model):
         self.target_embed = None
         self.target_lm_head = None
         self.attached_model = None
+        self._nova_mtp = None
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
@@ -97,6 +103,7 @@ class NemoChonkMTPModel(Model):
 
     def attach_to(self, target):
         """Bind to target model: share embed_tokens / lm_head and export post-final-norm hidden state."""
+        self._nova_mtp = None
         self.input_layer.attached_model = weakref.ref(target)
         self.attached_model = weakref.ref(target)
 
@@ -122,6 +129,20 @@ class NemoChonkMTPModel(Model):
 
     def default_load_params(self, max_chunk_size):
         return {}
+
+    @override
+    def forward_ls(self, x: torch.Tensor, params: dict):
+        if _draft_graphs:
+            from ..modules.nova_mtp import draft_forward
+            result = draft_forward(self, x, params)
+            if result is not None:
+                return result
+        return super().forward_ls(x, params)
+
+    @override
+    def unload(self):
+        self._nova_mtp = None
+        return super().unload()
 
     def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
         return self.attached_model().lm_head_argmax(state, params)

@@ -128,6 +128,19 @@ The scheduler requires the `avx2-splitk` tier on x86-64 Linux with 11 participat
 
 The standalone check compares 898 full outputs in fresh processes with the switch off and on, including wide activations and fallback cases. Setting `EXL3_NOVA_WORKERS=1` also includes this check in `bash nova/check.sh`. Unset `EXL3_NOVA_WORKERS` and restart the worker to restore the original scheduling while keeping the AVX2 kernel.
 
+## Optional CUDA graphs for MTP drafting
+
+The [draft experiment](DRAFT.md) records the GPU work on either side of NemoChonk draft attention. The token embedding, attention, cache updates and sampling still run for each proposal. The switch is off by default. It changes how the process launches existing kernels. It leaves the model, draft policy and native build unchanged.
+
+With the Nova checkout on `PYTHONPATH` and its extension available, run the standalone check and then start a new inference worker in the same shell.
+
+```bash
+python3 nova/checks/check_mtp_graph.py
+export EXL3_NOVA_DRAFT_GRAPH=1
+```
+
+The first eight eligible draft steps warm up the ordinary path. Look for `Nova SM86 active | MTP draft graphs` after capture. The tested path uses a single SM86 device, a fully GPU-resident draft block, one sequence and one token per call. The target model may offload experts to the CPU. Unsupported shapes, LoRA calls, alternate streams and `EXL3_GRAPHS=0` keep the ordinary forward path. Unset `EXL3_NOVA_DRAFT_GRAPH` and restart the worker to turn it off.
+
 ## Optional CPU and GPU handoff on SM86
 
 The [handoff experiment](SIGNAL.md) uses the same [native build steps](#optional-avx2-expert-kernel-on-linux) as the AVX2 extension. Rebuild from this revision before testing. The CPU kernel choice is independent. To try the handoff after setting the native import path, run the following in a dedicated shell.

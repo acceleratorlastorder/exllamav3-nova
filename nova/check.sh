@@ -24,6 +24,9 @@ fi
 if [[ "${EXL3_NOVA_QKVZ:-0}" == 1 ]]; then
     "$python" nova/checks/check_qkvz.py
 fi
+if [[ "${EXL3_NOVA_DRAFT_GRAPH:-0}" == 1 ]]; then
+    "$python" nova/checks/check_mtp_graph.py
+fi
 if [[ "${EXL3_NOVA_WORKERS:-0}" == 1 ]]; then
     "$python" nova/checks/check_workers.py
 fi

@@ -23,6 +23,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [Compact recurrent scan](SCAN.md) | `EXL3_NOVA_SCAN=1` | Optional native SM86 kernel. Scan and copy time fell 68.0%. Generation changed +2.56% on 44 matched replays and +2.25% on 64 ordinary requests. |
 | [Direct QKVZ projection](QKVZ.md) | `EXL3_NOVA_QKVZ=1` | Optional native SM86 kernel. GPU time for projection and expansion changed -8.5% at one to three drafts. Generation changed +0.99% in 44 fixed replays and +0.53% in 64 ordinary pairs. |
 | [CPU scheduling for repeated experts](WORKERS.md) | `EXL3_NOVA_WORKERS=1` | Optional on 11 AVX2 workers. The gap before GPU collection fell 13.8% in a mixed code trace. Generation changed +0.22% in 44 fixed replays and +0.11% in 64 ordinary pairs. |
+| [CUDA graphs for MTP drafting](DRAFT.md) | `EXL3_NOVA_DRAFT_GRAPH=1` | Optional on SM86 for one GPU draft block. Draft time fell 16.6% in 6,619 matched rounds. Generation changed +1.67% on replay and +0.90% in 64 ordinary pairs. |
 
 ## Fresh 32K prefill
 
