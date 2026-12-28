@@ -8,6 +8,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 #include "../ptx.cuh"
@@ -240,6 +242,75 @@ inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uin
         reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value), reinterpret_cast<uint32_t*>(abort_flag));
 }
 
+#if defined(__linux__) && !defined(USE_ROCM)
+// One SM86 block covers up to five 768-wide rows. Join all the lanes that
+// touch the mapped slot before one lane publishes the sequence to the host.
+// Any outstanding waits stay on the stream, preserving the cyclic
+// comparisons and worker watchdog.
+bool nova_handoff(int64_t rows, int64_t width)
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXL3_NOVA_HANDOFF");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled || rows < 2 || rows > 5 || width != 768 ||
+        !g_memops_enabled.load(std::memory_order_relaxed) ||
+        !g_memops_ok.load(std::memory_order_relaxed) || !memops().resolved)
+        return false;
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    return prop->major == 8 && prop->minor == 6;
+}
+
+__global__ void nova_issue_kernel(
+    int64_t* sel, const int64_t* map, float* hist, const int4* x, const uint16_t* weights,
+    int32_t* h_sel, int4* h_x, uint16_t* h_w, int32_t* active, int rows, int first_cpu,
+    uint32_t* ready, uint32_t seq)
+{
+    const int t = threadIdx.x;
+    bool cpu = false;
+    if (t < rows * 10)
+    {
+        int64_t id = sel[t];
+        if (map)
+        {
+            atomicAdd(hist + id, 1.f);
+            id = map[id];
+            sel[t] = id;
+        }
+        cpu = id >= first_cpu;
+        h_sel[t] = cpu ? int32_t(id - first_cpu) : -1;
+    }
+    const int any = __syncthreads_or(cpu);
+    if (t == 0) *active = any;
+    if (any)
+    {
+        if (t < rows * 10) h_w[t] = weights[t];
+        if (t < rows * 96) h_x[t] = x[t];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) stg_release_sys_u32(ready, seq);
+}
+
+__global__ void nova_collect_add_kernel(
+    float4* out, const float4* h_out, const int32_t* active, uint32_t* consumed, uint32_t seq)
+{
+    const int t = threadIdx.x;
+    if (*active)
+    {
+        float4 v;
+        asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                     : "l"(h_out + t) : "memory");
+        const auto a = out[t];
+        out[t] = make_float4(a.x + v.x, a.y + v.y, a.z + v.z, a.w + v.w);
+    }
+    // Even an empty job must release its slot. No lane may still be
+    // reading the previous tenant when another stream reuses it.
+    __syncthreads();
+    if (t == 0) stg_release_sys_u32(consumed, seq);
+}
+#endif
 } // namespace
 
 bool exl3_moe_split_issue_fused
@@ -286,6 +357,39 @@ bool exl3_moe_split_issue_fused
 
     const at::cuda::OptionalCUDAGuard device_guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
+#if defined(__linux__) && !defined(USE_ROCM)
+    if (nova_handoff(rows, hi) && slot >= 0 && slot < MOE_MAX_SLOTS && topk == 10 && y.dim() == 2 && y.size(0) == rows && y.size(1) == hi &&
+        y.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf && sel.scalar_type() == at::kLong &&
+        sel.numel() == rows * topk && w.numel() == sel.numel() && dev_count.scalar_type() == at::kInt &&
+        y.is_contiguous() && sel.is_contiguous() && w.is_contiguous() &&
+        ((reinterpret_cast<uintptr_t>(y.data_ptr()) | h_x_ptr) & 15) == 0 &&
+        map.has_value() == hist.has_value() &&
+        (!map || (map->scalar_type() == at::kLong && hist->scalar_type() == at::kFloat)))
+    {
+        static const int logged = std::fprintf(stderr, " -- Nova SM86 handoff active | issue\n");
+        (void)logged;
+        // The previous collector may already have released this slot. Only
+        // trust the exact sequence at the expected, host-addressable flag.
+        // A different device alias, a stale word or an unfinished collector
+        // keeps the original stream wait. Never poll on the submitting CPU.
+        if (prev_seq)
+        {
+            const uintptr_t host_flag = shm_base + MOE_SLOT_FLAGS_OFFSET + (2 * MOE_MAX_SLOTS + slot) * 64;
+            if (consumed_flag != host_flag ||
+                load_acquire_u32(reinterpret_cast<const uint32_t*>(host_flag)) != uint32_t(prev_seq))
+                flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
+        }
+        nova_issue_kernel<<<1, 512, 0, stream>>>(
+            sel.data_ptr<int64_t>(), map ? map->data_ptr<int64_t>() : nullptr,
+            hist ? hist->data_ptr<float>() : nullptr, static_cast<const int4*>(y.data_ptr()),
+            static_cast<const uint16_t*>(w.data_ptr()), reinterpret_cast<int32_t*>(h_sel_ptr),
+            reinterpret_cast<int4*>(h_x_ptr), reinterpret_cast<uint16_t*>(h_w_ptr),
+            dev_count.data_ptr<int32_t>() + slot, rows, first_cpu,
+            reinterpret_cast<uint32_t*>(data_ready_flag), uint32_t(seq));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return true;
+    }
+#endif
     if (prev_seq) flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
     moe_split_issue(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu);
     flag_write_on(stream, data_ready_flag, seq);
@@ -308,6 +412,20 @@ void exl3_moe_split_collect_fused
     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
     flag_wait_on(stream, done_flag, seq, abort_flag);
+#if defined(__linux__) && !defined(USE_ROCM)
+    if (final_out.dim() == 2 && nova_handoff(final_out.size(0), ho) && final_out.size(1) == ho &&
+        final_out.scalar_type() == at::kFloat && final_out.is_contiguous() && dev_count.scalar_type() == at::kInt &&
+        ((reinterpret_cast<uintptr_t>(final_out.data_ptr()) | h_out_ptr) & 15) == 0)
+    {
+        static const int logged = std::fprintf(stderr, " -- Nova SM86 handoff active | collect\n");
+        (void)logged;
+        nova_collect_add_kernel<<<1, final_out.size(0) * 192, 0, stream>>>(
+            static_cast<float4*>(final_out.data_ptr()), reinterpret_cast<const float4*>(h_out_ptr),
+            dev_count.data_ptr<int32_t>() + slot, reinterpret_cast<uint32_t*>(consumed_flag), uint32_t(seq));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+#endif
     moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho);
     // Consumption is published AFTER the readback on this same stream: the slot's next tenant
     // (possibly issuing from another device) gates on it

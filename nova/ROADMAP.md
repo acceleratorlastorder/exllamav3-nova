@@ -17,6 +17,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [GPU allocation by layer](HANDOFF.md) | `EXL3_NOVA_BALANCE=1` | Optional with verification. Matched generation improved 1.8%. Ordinary throughput rose 0.9% overall, with opposite results in the two run orders. Budget an extra 80 MiB on the tested split. |
 | [AVX2 CPU experts](AVX2.md) | `EXL3_NOVA_AVX2=1` | Requires a native rebuild. Split-K throughput improved 8.9%, matched generation changed +0.9% and ordinary generation changed +3.1%. |
 | [Revised SM86 expert kernels](GPU.md) | Included in verification graphs | GPU projections took 10.7% less time across 28 layers. Matched generation changed +0.34%, ordinary generation +1.51% and 20 extra prompts +0.50%. The wait before collecting CPU results varied between traces. |
+| [CPU and GPU handoff](SIGNAL.md) | `EXL3_NOVA_HANDOFF=1` | Requires a native rebuild. CUDA stream flag calls fell 73.6%. Matched generation changed +0.29% and ordinary generation changed +1.80%. Off by default. |
 
 ## Fresh 32K prefill
 

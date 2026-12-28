@@ -1588,7 +1588,9 @@ __global__ void moe_split_issue_kernel
     // Activations, zero-padded to the quantized input width. Vectorized when both widths
     // are 8-half aligned (they are for every real model dim); PCIe write-combining wants
     // the widest coalesced stores it can get
-    if ((h_ & 7) == 0 && (hi & 7) == 0)
+    // A contiguous slice can start partway through an int4.
+    if ((h_ & 7) == 0 && (hi & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(h_x)) & 15u) == 0)
     {
         const int h8 = h_ >> 3, hi8 = hi >> 3;
         const int4* y4 = reinterpret_cast<const int4*>(y);

@@ -112,6 +112,19 @@ export EXL3_NOVA_AVX2=1
 
 The check launches separate CPU processes and compares 360 complete expert forwards. Add `--benchmark` to also run ten throughput probes per setting with 11 CPU workers. It requires a native build containing the switch. The first eligible kernel call logs `Nova AVX2 2-bit expert kernel active` once per process. The probe can trigger that message. Check the worker startup line for `avx2` or `avx2-splitk` to confirm the selected tier. To return to the normal kernel in the same build, unset `EXL3_NOVA_AVX2` and restart the worker. To return to a previously installed extension, also remove the private build directory from the import path and restart the server.
 
+## Optional CPU and GPU handoff on SM86
+
+The [handoff experiment](SIGNAL.md) uses the same [native build steps](#optional-avx2-expert-kernel-on-linux) as the AVX2 extension. Rebuild from this revision before testing. The CPU kernel choice is independent. To try the handoff after setting the native import path, run the following in a dedicated shell.
+
+```bash
+python3 nova/checks/check_handoff.py
+export EXL3_NOVA_HANDOFF=1
+```
+
+Start a new inference process in that shell. On Linux with CUDA stream memory operations and an SM86 GPU, look for both `Nova SM86 handoff active | issue` and `Nova SM86 handoff active | collect`. The switch is read once. Unset it and restart to restore the original signaling path. The alignment fix is active in both modes.
+
+The kernels publish the job and slot release signals directly for two to five rows of width 768. Submission requires ten routes per row. The GPU still waits for the CPU result. Unsupported operations keep the original implementation. The standalone test runs both settings on an SM86 GPU with mapped host memory and checks that the requested kernels ran. See the [measurements](SIGNAL.md) for the verification, CPU and sampling settings used in the comparison.
+
 ## Optional GPU expert allocation by layer
 
 With the [verification settings above](#optional-verification-graphs-on-sm86), set `EXL3_NOVA_BALANCE=1` before loading the model. This experiment redistributes the configured total number of GPU expert slots across the 28 routed layers of NemoChonk. A complete saved routing history is required. It uses the same ranked exchanges between requests. The allocation itself changes only when loading the model.
