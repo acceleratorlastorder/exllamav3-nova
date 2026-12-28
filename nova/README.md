@@ -143,6 +143,24 @@ Start the inference process with that environment. Look for `fused GDN projectio
 * The kernel handles one sequence, a 3,072-wide hidden state, 24 Q/K heads of width 128, 24 V heads of width 64, three Householder steps and a four-tap convolution. It accepts both ordinary state updates and speculative history.
 * Active LoRA, other shapes and devices, or `EXL3_GDN_FUSE_CONV=0` select the existing implementation. To roll back, unset `EXL3_NOVA_GDN5` and restart the process. No cache conversion is required.
 
+## Optional compact recurrent scan
+
+NemoChonk applies three Householder steps per token. Its decoder keeps the third output. The [compact CUDA scan](SCAN.md) performs all three state updates, computes the retained output and writes it to its destination. This saves the intermediate output calculations and the separate extraction kernel.
+
+The switch defaults to off. Rebuild the **native extension** with the [private build steps](#optional-avx2-expert-kernel-on-linux). The companion build in `nova/build.sh` is separate. Set up `PYTHONPATH` as shown there and run the checks in fresh processes.
+
+```bash
+EXL3_NOVA_SCAN=0 python3 nova/checks/check_scan.py
+EXL3_NOVA_SCAN=1 python3 nova/checks/check_scan.py
+export EXL3_NOVA_SCAN=1
+```
+
+Start the inference process from that environment. Look for `compact GDP scan | FP32 state` on the first eligible call. To roll back, unset `EXL3_NOVA_SCAN` and restart. No weights, routing history or cache formats change.
+
+* The kernel targets SM86, a single sequence with 1–16 rows, 24 key and value heads, 128 key channels and 64 value channels per head, three Householder steps and FP32 recurrent state. It supports both in-place and speculative updates. FP16 state, other geometries and other devices use the original path.
+* This switch works independently of the five-row projection kernel and of the expert placement policy. It leaves prompt prefill kernels, speculative acceptance and replay of the accepted prefix unchanged.
+* The synthetic check compares every state slot and the retained outputs against the native scan, including CUDA graph replay with changing pointers. `EXL3_NOVA_SCAN=1 bash nova/check.sh` runs both settings as part of the Nova checks.
+
 ## Optional GPU expert allocation by layer
 
 With the [verification settings above](#optional-verification-graphs-on-sm86), set `EXL3_NOVA_BALANCE=1` before loading the model. This experiment redistributes the configured total number of GPU expert slots across the 28 routed layers of NemoChonk. A complete saved routing history is required. It uses the same ranked exchanges between requests. The allocation itself changes only when loading the model.

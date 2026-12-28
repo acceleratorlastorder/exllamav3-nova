@@ -15,6 +15,7 @@
 #else
     #include "../quant/exl3_gemv_fp32.cuh"
     #include "../quant/nova_gdn5.cuh"
+    #include "../nova_gdp_scan.cuh"
 #endif
 #include "../gdn.cuh"
 #include "../add.cuh"
@@ -37,6 +38,15 @@ static bool nova_gdn5_enabled()
 {
     static const bool enabled = [] {
         const char* e = std::getenv("EXL3_NOVA_GDN5");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool nova_scan_enabled()
+{
+    static const bool enabled = [] {
+        const char* e = std::getenv("EXL3_NOVA_SCAN");
         return e && std::strcmp(e, "1") == 0;
     }();
     return enabled;
@@ -707,26 +717,36 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         );
     }
 
-    cuda_recurrent_gated_delta_rule_gr
-    (
-        s.conv_out,
-        s.g,
-        s.beta,
-        recurrent_state,
-        gdp ? s.core_attn_out_exp : s.core_attn_out,
-        num_k_heads,
-        num_v_heads,
-        k_head_dim,
-        v_head_dim,
-        slots_scan,
-        history,
-        slots_in,
-        graph
-    );
-
-    if (gdp && R > 1)
+    bool compact = false;
+#if !defined(USE_ROCM)
+    if (gdp && bsz == 1 && nova_scan_enabled() && num_householder == 3 &&
+        num_k_heads == 24 && num_v_heads == 24 && k_head_dim == 128 && v_head_dim == 64)
+        compact = nova_gdp_scan(s.conv_out, s.g, s.beta, recurrent_state, s.core_attn_out,
+                                slots_scan, history, slots_in, R, graph);
+#endif
+    if (!compact)
     {
-        gdp_extract_last_step_gr(s.core_attn_out_exp, s.core_attn_out, num_householder, graph);
+        cuda_recurrent_gated_delta_rule_gr
+        (
+            s.conv_out,
+            s.g,
+            s.beta,
+            recurrent_state,
+            gdp ? s.core_attn_out_exp : s.core_attn_out,
+            num_k_heads,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            slots_scan,
+            history,
+            slots_in,
+            graph
+        );
+
+        if (gdp && R > 1)
+        {
+            gdp_extract_last_step_gr(s.core_attn_out_exp, s.core_attn_out, num_householder, graph);
+        }
     }
 
     norm->run_gr(s.core_attn_out, s.core_attn_out_f, s.z, graph);

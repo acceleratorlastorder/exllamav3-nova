@@ -162,12 +162,34 @@ def test_gdn_layer_state_conv_rewind_matches_reference(device, max_history):
     torch.cuda.synchronize(device)
     _conv_rewind_reference(ref, 0, 3, 0)
     assert torch.equal(a.conv_state, ref.conv_state)
+    # A four-token discard is legal for last_history == 3, but this ring only holds three.
     a.spec_shape = (1, 4, 1)
-    with pytest.raises(RuntimeError, match = "outside the recorded history"):
+    with pytest.raises(RuntimeError, match = "exceeds conv ring history"):
         _rewind_layers([a], 0, 3, 4, 0, a.spec_shape, 0, 1)
     a.spec_shape = (1, 5, 1)
     with pytest.raises(RuntimeError, match = "exceeds conv ring history"):
         _rewind_layers([a], 0, 4, 4, 0, a.spec_shape, 0, 1)
+
+
+@torch.inference_mode()
+def test_gdn_layer_state_full_discard(device):
+    # SoloSpec can discard the entire pass including its first token. Give the
+    # ring one extra column so the history and capacity limits are independent.
+    a = _layer_state(device, 2, 5, 384, 4, 4, 32, 64)
+    ref = _layer_state(device, 2, 5, 384, 4, 4, 32, 64)
+    ref.conv_state.copy_(a.conv_state)
+    state = a.recurrent_state.clone()
+    a.spec_shape = (1, 4, 1)
+    with pytest.raises(RuntimeError, match = "outside the recorded history"):
+        _rewind_layers([a], 1, 3, 5, 0, a.spec_shape, 2, 3)
+    assert torch.equal(a.conv_state, ref.conv_state)
+    assert torch.equal(a.recurrent_state, state)
+
+    # No prefix remains to replay. Only the selected conv window should change.
+    _rewind_layers([a], 1, 3, 4, 0, a.spec_shape, 2, 3)
+    _conv_rewind_reference(ref, 1, 3, 4)
+    assert torch.equal(a.conv_state, ref.conv_state)
+    assert torch.equal(a.recurrent_state, state)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float, torch.half], ids = ["fp32_state", "fp16_state"])
