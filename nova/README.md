@@ -125,6 +125,24 @@ Start a new inference process in that shell. On Linux with CUDA stream memory op
 
 The kernels publish the job and slot release signals directly for two to five rows of width 768. Submission requires ten routes per row. The GPU still waits for the CPU result. Unsupported operations keep the original implementation. The standalone test runs both settings on an SM86 GPU with mapped host memory and checks that the requested kernels ran. See the [measurements](SIGNAL.md) for the verification, CPU and sampling settings used in the comparison.
 
+## Optional five-row Gated DeltaNet kernel
+
+When NemoChonk checks four draft tokens together with the current token, the five-row pass can use a [single CUDA kernel](GDN5.md) for the Q/K/V/Z projections, causal convolution and packing the recurrent input. Shorter passes and 15-token prompt copies keep their existing paths.
+
+This option is off by default. Rebuild the **native extension** using the [private build steps](#optional-avx2-expert-kernel-on-linux). The companion libraries built by `nova/build.sh` do not contain this kernel. With the private extension on `PYTHONPATH`, run the following in separate processes.
+
+```bash
+EXL3_NOVA_GDN5=0 python3 nova/checks/check_gdn5.py
+EXL3_NOVA_GDN5=1 python3 nova/checks/check_gdn5.py
+export EXL3_NOVA_GDN5=1
+```
+
+Start the inference process with that environment. Look for `fused GDN projection, convolution and expansion | 5 rows` on the first eligible call. The test uses synthetic full-size projection weights and checks the graph with changing state pointers. It also checks fallback with an active Q adapter and reordered slices. Running `EXL3_NOVA_GDN5=1 bash nova/check.sh` includes both settings in the Nova suite.
+
+* The cooperative grid needs an SM86 GPU with at least 72 SMs. The reference test used an RTX 3090. The Q/K/V/Z weights must form the exact 6-bit mul1 bundle used in this checkpoint. The overall checkpoint is 2.12 bpw.
+* The kernel handles one sequence, a 3,072-wide hidden state, 24 Q/K heads of width 128, 24 V heads of width 64, three Householder steps and a four-tap convolution. It accepts both ordinary state updates and speculative history.
+* Active LoRA, other shapes and devices, or `EXL3_GDN_FUSE_CONV=0` select the existing implementation. To roll back, unset `EXL3_NOVA_GDN5` and restart the process. No cache conversion is required.
+
 ## Optional GPU expert allocation by layer
 
 With the [verification settings above](#optional-verification-graphs-on-sm86), set `EXL3_NOVA_BALANCE=1` before loading the model. This experiment redistributes the configured total number of GPU expert slots across the 28 routed layers of NemoChonk. A complete saved routing history is required. It uses the same ranked exchanges between requests. The allocation itself changes only when loading the model.

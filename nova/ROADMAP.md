@@ -19,6 +19,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [Revised SM86 expert kernels](GPU.md) | Included in verification graphs | GPU projections took 10.7% less time across 28 layers. Matched generation changed +0.34%, ordinary generation +1.51% and 20 extra prompts +0.50%. The wait before collecting CPU results varied between traces. |
 | [CPU and GPU handoff](SIGNAL.md) | `EXL3_NOVA_HANDOFF=1` | Requires a native rebuild. CUDA stream flag calls fell 73.6%. Matched generation changed +0.29% and ordinary generation changed +1.80%. Off by default. |
 | [Calibrated placement](TAIL.md) | `EXL3_NOVA_BALANCE=tail` | Experimental, off by default. The gap result reversed with run order. Compared with frequency placement, generation changed -0.24% on matched replay, +0.42% on ordinary requests and -2.61% on the extra 20 prompts. |
+| [Five-row Gated DeltaNet](GDN5.md) | `EXL3_NOVA_GDN5=1` | Optional native SM86 kernel. Four-draft target time fell 2.76%. Generation changed +0.49% on matched replay, +0.02% on ordinary requests and -1.05% on 20 extra prompts. |
 
 ## Fresh 32K prefill
 

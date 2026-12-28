@@ -1,5 +1,7 @@
 #include <Python.h>
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
 #include "gated_delta_net.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -12,6 +14,7 @@
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #else
     #include "../quant/exl3_gemv_fp32.cuh"
+    #include "../quant/nova_gdn5.cuh"
 #endif
 #include "../gdn.cuh"
 #include "../add.cuh"
@@ -28,6 +31,32 @@ static bool gdn_fuse_conv_enabled()
     }
     return enabled != 0;
 }
+
+#if !defined(USE_ROCM)
+static bool nova_gdn5_enabled()
+{
+    static const bool enabled = [] {
+        const char* e = std::getenv("EXL3_NOVA_GDN5");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return enabled;
+}
+
+// The cooperative kernel assigns one group of blocks to each 1,536-column
+// slice. Validate the CPU copy without synchronizing a device tensor.
+static bool nova_gdn5_layout(const at::Tensor& meta)
+{
+    if (meta.size(1) != 12) return false;
+    const auto m = meta.accessor<int, 2>();
+    const int widths[] = {3072, 9216, 4608, 1536};
+    int j = 0;
+    for (int i = 0; i < 4; ++i)
+        for (int off = 0; off < widths[i]; off += 1536, ++j)
+            if (m[0][j] != i || m[1][j] != off || m[2][j] != 1536 ||
+                m[3][j] != widths[i] || m[4][j] != i) return false;
+    return true;
+}
+#endif
 
 at::Tensor BC_GatedDeltaNet::run_bsz1_a
 (
@@ -359,6 +388,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     int R = bsz * seqlen;
     bool use_qkvz = qkvz_ptrs_trellis.has_value() && !kda && R <= 32;
     bool conv_fused = false;
+    bool expanded = false;
 
     // qkv/z projections: bypass BC_LinearEXL3::run_gr, which hard-refuses graph capture above 1
     // row -- call exl3_gemm_gr directly with this slot's own xh scratch instead, exactly like
@@ -465,6 +495,49 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             if (conv_fused)
                 AT_CUDA_CHECK(cudaPeekAtLastError());
         }
+#if !defined(USE_ROCM)
+        // Four draft tokens and the current token exceed the native four-row limit.
+        // Keep the graph's three dynamic pointers in the same order as native fusion.
+        if (R == 5 && bsz == 1 && gdp && !active_lora && nova_gdn5_enabled() &&
+            gdn_fuse_conv_enabled() && qkvz_mul1 && qkvz_K == 6 &&
+            num_k_heads == 24 && num_v_heads == 24 && k_head_dim == 128 &&
+            v_head_dim == 64 && num_householder == 3 &&
+            x.size(2) == 3072 && x.scalar_type() == at::kHalf &&
+            conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
+            conv_state.size(1) == 16896 && conv_state.size(2) >= 4 &&
+            conv1d_weight.scalar_type() == at::kBFloat16 && conv1d_weight.is_contiguous() &&
+            conv1d_weight.size(0) == 16896 && conv1d_weight.size(1) == 4 &&
+            (!conv1d_bias || (conv1d_bias->scalar_type() == at::kBFloat16 &&
+                              conv1d_bias->is_contiguous() && conv1d_bias->numel() == 16896)) &&
+            slots.scalar_type() == at::kInt && slots.is_contiguous() && slots.numel() == 1 &&
+            s.conv_out.scalar_type() == at::kBFloat16 && s.conv_out.numel() == 15 * 7680 &&
+            s.q_tmp.scalar_type() == at::kFloat && s.k_tmp.scalar_type() == at::kFloat &&
+            s.v_tmp.scalar_type() == at::kFloat && s.z.scalar_type() == at::kFloat &&
+            s.q_tmp.numel() == 5 * 3072 && s.k_tmp.numel() == 5 * 9216 &&
+            s.v_tmp.numel() == 5 * 4608 && s.z.numel() == 5 * 1536 &&
+            s.qkvz_xh.scalar_type() == at::kHalf && s.qkvz_xh.numel() == 4 * 5 * 3072 &&
+            nova_gdn5_layout(qkvz_meta.value()))
+        {
+            expanded = nova_gdn5_launch(
+                (const half*) x.data_ptr(), conv_state.data_ptr(), (const int*) slots.data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_trellis->data_ptr(), (const uintptr_t*) qkvz_ptrs_suh->data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_svh->data_ptr(), (half*) s.qkvz_xh.data_ptr(),
+                (const uintptr_t*) s.qkvz_c_ptrs.data_ptr(), (const int*) qkvz_n_stride.data_ptr(),
+                (const int*) qkvz_had_src.data_ptr(), (const int*) qkvz_conv_off.data_ptr(),
+                conv1d_weight.data_ptr(), conv1d_bias ? conv1d_bias->data_ptr() : nullptr,
+                s.conv_out.data_ptr(), (int) conv_state.size(2), history, x.get_device(),
+                graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream(), graph);
+            conv_fused = expanded;
+            if (expanded)
+            {
+                static const bool logged = [] {
+                    std::fprintf(stderr, "Nova SM86 active | fused GDN projection, convolution and expansion | 5 rows\n");
+                    return true;
+                }();
+                (void) logged;
+            }
+        }
+#endif
         if (!conv_fused)
         {
             at::Tensor x3 = x.view({1, R, x.size(2)});
@@ -619,7 +692,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         }
     }
 
-    if (gdp)
+    if (gdp && !expanded)
     {
         gdp_expand_conv_gr
         (
