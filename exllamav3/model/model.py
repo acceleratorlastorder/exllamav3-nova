@@ -726,7 +726,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             ):
                 from .moe_cpu_host import MoeCpuHost
                 MoeCpuHost.for_config(self.config)._spawn()
-                if cpu_split and os.environ.get("EXL3_NOVA_BALANCE") == "1":
+                if cpu_split and os.environ.get("EXL3_NOVA_BALANCE") in ("1", "tail"):
                     from ..modules.nova_balance import prepare
                     balanced = prepare(self, cpu_split)
 

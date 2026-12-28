@@ -87,10 +87,22 @@ def prepare(model, split):
     slots = allocate([m.key for m in layers], stats, resident)
     if not slots or not any(x != resident for x in slots.values()) or not all(map(_uniform_tensors, layers)):
         return ()
+    learn = False
+    if os.environ.get("EXL3_NOVA_BALANCE") == "tail" and resident % _BLOCK == 0:
+        from . import nova_tail
+        calibration = nova_tail.load(config, list(slots))
+        if calibration is None:
+            learn = True
+            print("Nova SM86 | sampling verification routes for next load", flush=True)
+        else:
+            slots = nova_tail.allocate(list(slots), stats, resident, calibration, _SPREAD)
+            print("Nova SM86 | calibrated CPU cost allocation", flush=True)
     # Freeze the same counts for the per-layer permutation. The cache file
     # may be updated by a different process while the checkpoint is loading.
     for m in layers:
         m._nova_balance = (_EXPERTS - slots[m.key], stats[m.key])
+        if learn:
+            m._nova_balance += (nova_tail.Sample(),)
     print(f"Nova SM86 active | balanced expert slots | {sum(slots.values())} GPU, "
           f"{min(slots.values())} to {max(slots.values())} per layer", flush=True)
     return layers

@@ -83,6 +83,7 @@ def test_equal_bytes_required_for_every_projection():
 
 @pytest.fixture
 def trunk(monkeypatch):
+    monkeypatch.setenv("EXL3_NOVA_BALANCE", "1")
     for name in ("NOVA_VERIFY", "NEMO_FUSED_DECODE", "NEMO_RANKED_SWAP", "NEMO_BOUNDARY_SWAP",
                  "NEMO_OVERLAP", "GRAPHS", "MOE_CPU_SWAP"):
         monkeypatch.setenv("EXL3_" + name, "1")
@@ -176,3 +177,29 @@ def test_opt_in_and_cleanup_after_interrupted_load(trunk, monkeypatch):
             list(Model.load_gen(model, device="cuda:0"))
         assert not any(hasattr(m, "_nova_balance") for m in model)
     assert seen == [0, 28, 0]
+
+
+def test_calibration_requires_explicit_request_and_valid_split(trunk, monkeypatch, tmp_path):
+    from exllamav3.modules import nova_tail
+
+    model, _ = trunk
+    monkeypatch.setattr(nova_tail, "_path", lambda config: tmp_path / "curve.json")
+    monkeypatch.setenv("EXL3_NOVA_BALANCE", "1")
+    assert balance.prepare(model, 208)
+    original = [m._nova_balance for m in model]
+    assert all(len(p) == 2 for p in original)
+    monkeypatch.setenv("EXL3_NOVA_BALANCE", "tail")
+    assert balance.prepare(model, 207)
+    assert all(len(m._nova_balance) == 2 for m in model)
+    assert balance.prepare(model, 208)
+    assert all(isinstance(m._nova_balance[2], nova_tail.Sample) for m in model)
+    assert [m._nova_balance[:2] for m in model] == original
+    assert len({id(m._nova_balance[2]) for m in model}) == 28
+    for m in model:
+        assert m._nova_balance[2].data is None
+    curves = {m.key: [1000] * 38 + [0] * 26 for m in model}
+    monkeypatch.setattr(nova_tail, "load", lambda *_: (512, curves))
+    assert balance.prepare(model, 208)
+    assert all(len(m._nova_balance) == 2 for m in model)
+    assert sum(m._nova_balance[0] for m in model) == 28 * 208
+    assert all(m._nova_balance[1] is prev[1] for m, prev in zip(model, original))

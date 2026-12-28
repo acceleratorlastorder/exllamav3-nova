@@ -133,6 +133,17 @@ The loader checks all routed projections for uniform 2-bit mul1 weights. It keep
 
 The same total slot count can require more VRAM. Changing which experts run on the CPU can also change numerical results. [Measurements and limitations](HANDOFF.md) include both effects. To restore the original split, unset `EXL3_NOVA_BALANCE` and reload. No new profile format or CUDA rebuild is required for this option.
 
+### Optional calibration for bursts of CPU work
+
+The [calibrated policy](TAIL.md) uses the same expert budget and eligibility checks as frequency balancing. With the verification settings above, set `EXL3_NOVA_BALANCE=tail` before model load. This is a Python experiment. No additional native rebuild is needed for the allocation policy itself.
+
+1. Start with an existing, complete expert history. Without one, the normal split stays active until a later load. The GPU count per layer must be divisible by eight before balancing. Other eligible counts retain frequency balancing.
+2. On the first eligible load, look for `sampling verification routes for next load`. Run representative requests. The model initially uses frequency balancing. Sampling adds a device copy for each eligible layer call and up to about 22 MiB of sample buffers on this model.
+3. At the normal expert statistics save or unload, each of the 28 layers needs the same number of samples, at least 512 and at most 2,048. Look for `saved CPU cost curves`. The cache contains per-layer totals for each possible split. Raw routes, tokens and text are excluded.
+4. Reload with the same switch. Look for `calibrated CPU cost allocation` and `balanced expert slots`. A valid cache skips sampling. The allocation stays fixed until reload. Ranked swaps still run between requests.
+
+The cost file uses the same model-specific filename as the frequency history under the `nova-tail` subdirectory of the expert statistics cache. To retrain after a workload change, move that one cost file aside with the model unloaded. To ignore it, use `EXL3_NOVA_BALANCE=1` for frequency balancing or unset the switch for the normal split and reload. Moving experts can change rounding and generated text. Compare both speed and output quality on your prompts.
+
 ## Long-run expert placement experiment
 
 Nova adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.

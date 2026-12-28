@@ -88,6 +88,9 @@ def save_expert_stats(infer_params):
     if not reg or reg[0]._split_step_count < _STATS_MIN_STEPS:
         return
     config = reg[0].config
+    if any(getattr(m, "_nova_sample", None) is not None for m in reg):
+        from .nova_tail import save
+        save(reg)
     # The profiles are per expert count, which a draft component sharing the config needn't share
     by_count = {}
     for m in reg:
@@ -821,6 +824,7 @@ class BlockSparseMLP_CPU:
                 self._split_map = None
                 self._split_hist = None
                 self._nova_profile = None
+                self._nova_sample = None
                 self._split_pending = None
                 self.config.infer_params.moe_cpu_promote_state = None
         if self.cpu_offload:
@@ -1123,7 +1127,7 @@ class BlockSparseMLP_CPU:
         cpu = torch.device("cpu")
         plan = getattr(self, "_nova_balance", None)
         if plan is not None:
-            split_k, planned_counts = plan
+            split_k, planned_counts = plan[:2]
         first = self.num_experts - split_k
 
         # Same eligibility probes as the whole-layer path, on the tail experts
@@ -1272,6 +1276,7 @@ class BlockSparseMLP_CPU:
         self.routing_first = 0
         self.routing_last = first
         self.cpu_split_first = first
+        self._nova_sample = plan[2] if plan and len(plan) == 3 else None
         mode = ("promote-on-miss" if spares else "dynamic") if self._split_dynamic else "static"
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"

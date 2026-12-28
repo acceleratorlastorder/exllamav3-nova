@@ -139,6 +139,10 @@ class _VerifyPlan:
         # Submit applies the routing map and updates its histogram. Both submit
         # and collect must run outside capture.
         self.route.replay()
+        sample = getattr(m, "_nova_sample", None)
+        if sample is not None:
+            # Save logical hot-to-cold ranks before submit remaps them in place.
+            sample.record(self.selected)
         partial, pending = m.cpu_split_submit(self.latent, self.n, self.selected, self.weights)
         try:
             attention()
