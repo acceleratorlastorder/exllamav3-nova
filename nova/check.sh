@@ -12,6 +12,7 @@ export PYTHONDONTWRITEBYTECODE=1
 "$python" nova/checks/check_conv.py
 "$python" nova/checks/check_residual.py --no-timing
 EXL3_NOVA_VERIFY=1 "$python" nova/checks/check_verify.py
+EXL3_NOVA_VERIFY=1 "$python" nova/checks/check_verify_moe.py
 nvcc="${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}"
 if [[ ! -x "$nvcc" ]]; then nvcc=$(command -v nvcc); fi
 flags=(-arch=sm_86 -O3 -std=c++17)

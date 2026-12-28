@@ -7,6 +7,7 @@ import torch
 
 from .block_sparse_mlp_routing import routing_ds3
 from .linear import has_runtime_lora, lora_epoch
+from . import nova_verify_moe
 from ..util.tensor import g_tensor_cache
 
 
@@ -109,10 +110,15 @@ class _VerifyPlan:
             finally:
                 self.route.capture_end()
 
+            specialized = nova_verify_moe.prepare(m, n, self.latent, self.selected, self.weights)
             self.experts = torch.cuda.CUDAGraph()
             self.experts.capture_begin(pool=pool, capture_error_mode="thread_local")
             try:
-                m.bc.run_bszN(self.latent, self.selected, self.weights, True, False)
+                if specialized is None:
+                    m.bc.run_bszN(self.latent, self.selected, self.weights, True, False)
+                else:
+                    self.runs, args = specialized
+                    nova_verify_moe.capture(capture_stream, args)
                 self.shared = m.shared_experts.forward(self.post, params)
             finally:
                 self.experts.capture_end()
