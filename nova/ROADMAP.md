@@ -13,6 +13,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | Additional MTP checkpoint | `EXL3_NOVA_MTP_BOUNDARY=1` | Useful for repeated long prompts exactly one token past a page boundary. Budget another checkpoint and a slower first pass. |
 | [Long-run expert placement](PLACEMENT.md) | `EXL3_NOVA_LONG_RUN=1` | Keep off by default. On NemoChonk, fewer expert transfers did not consistently reduce total request time. |
 | [Verification graphs](VERIFY.md) | `EXL3_NOVA_VERIFY=1` | Optional on SM86. Generation improved 7.6% in 24 ordinary request pairs and 6.2% in 44 matched replays. Peak VRAM increased by 82–86 MiB in replay. |
+| [Two-bit expert projections](EXPERTS.md) | Included in verification graphs | Four-token verification took 5.7% less time across 826 rounds. Generation rose 3.2% in 44 matched replays against the previous graph implementation. Set `EXL3_NOVA_VERIFY_MOE=0` to compare with the original kernels. |
 
 ## Fresh 32K prefill
 
