@@ -91,6 +91,14 @@ The feature requires the fused NemoChonk decoder, CPU overlap, and swaps between
 
 For an A/B test, set `EXL3_NOVA_VERIFY_MOE=0` before starting a new process to retain verification graphs with the original expert kernels. Unset that override to restore automatic selection. The graphs reserve GPU memory and take time to capture. Compare cold and warmed sessions separately. After building, use `EXL3_NOVA_VERIFY=1 python3 nova/checks/check_verify.py` for graph ordering and attention checks and `EXL3_NOVA_VERIFY=1 python3 nova/checks/check_verify_moe.py` for expert comparisons.
 
+## Optional GPU expert allocation by layer
+
+With the [verification settings above](#optional-verification-graphs-on-sm86), set `EXL3_NOVA_BALANCE=1` before loading the model. This experiment redistributes the configured total number of GPU expert slots across the 28 routed layers of NemoChonk. A complete saved routing history is required. It uses the same ranked exchanges between requests. The allocation itself changes only when loading the model.
+
+The loader checks all routed projections for uniform 2-bit mul1 weights. It keeps the original split on a cold cache, with explicit placement statistics, with long-run placement or spare slots, or on unsupported hardware. Look for `balanced expert slots` and the total, minimum and maximum counts in the load log. On the tested 208 CPU expert setting, 8,512 GPU slots and 5,824 CPU slots are distributed across the model. The CPU count is now an average.
+
+The same total slot count can require more VRAM. Changing which experts run on the CPU can also change numerical results. [Measurements and limitations](HANDOFF.md) include both effects. To restore the original split, unset `EXL3_NOVA_BALANCE` and reload. No new profile format or CUDA rebuild is required for this option.
+
 ## Long-run expert placement experiment
 
 Nova adapts [ExLlamaV3 PR 847](https://github.com/turboderp-org/exllamav3/pull/847) to the ranked Nova swap path. It is off by default. To try it with the same prefill settings as the comparison, use a dedicated process and set these variables before importing the engine.
