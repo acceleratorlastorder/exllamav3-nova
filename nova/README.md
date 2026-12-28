@@ -8,7 +8,7 @@ The local release tag is `nova-v1.7.6.2`. Python retains the upstream version so
 
 ## Build and test
 
-Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. Only the optional [AVX2 experiment](#optional-avx2-expert-kernel-on-linux) requires rebuilding the native extension. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
+Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. The native experiments below require a [private build](#optional-avx2-expert-kernel-on-linux) from this revision. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-12.8 CXX=g++-13
@@ -111,6 +111,22 @@ export EXL3_NOVA_AVX2=1
 ```
 
 The check launches separate CPU processes and compares 360 complete expert forwards. Add `--benchmark` to also run ten throughput probes per setting with 11 CPU workers. It requires a native build containing the switch. The first eligible kernel call logs `Nova AVX2 2-bit expert kernel active` once per process. The probe can trigger that message. Check the worker startup line for `avx2` or `avx2-splitk` to confirm the selected tier. To return to the normal kernel in the same build, unset `EXL3_NOVA_AVX2` and restart the worker. To return to a previously installed extension, also remove the private build directory from the import path and restart the server.
+
+## Optional AVX2 scheduling for repeated experts
+
+The [worker experiment](WORKERS.md) splits each 128-column block of the CPU down projection into four independent tasks when a batch routes multiple rows to the same expert. It reuses the AVX2 kernel. The switch is off by default.
+
+Use the [native build steps](#optional-avx2-expert-kernel-on-linux) above with this revision. Run the standalone check before starting the server with both settings exported.
+
+```bash
+python3 nova/checks/check_workers.py
+export EXL3_NOVA_AVX2=1
+export EXL3_NOVA_WORKERS=1
+```
+
+The scheduler requires the `avx2-splitk` tier on x86-64 Linux with 11 participating workers. It applies to ungated 768 × 4096 experts with packed integer two-bit down weights, ten routes per row and two to five rows. The first eligible job logs `32-column expert bands`. A batch of unique routes uses the existing scheduler. Larger prefill batches, other worker counts and other tiers keep their usual behavior.
+
+The standalone check compares 898 full outputs in fresh processes with the switch off and on, including wide activations and fallback cases. Setting `EXL3_NOVA_WORKERS=1` also includes this check in `bash nova/check.sh`. Unset `EXL3_NOVA_WORKERS` and restart the worker to restore the original scheduling while keeping the AVX2 kernel.
 
 ## Optional CPU and GPU handoff on SM86
 

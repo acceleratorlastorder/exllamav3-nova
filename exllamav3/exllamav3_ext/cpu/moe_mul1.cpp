@@ -341,6 +341,7 @@ struct ForwardCtx
     // Per phase: split-K slices per group, units, and one cursor per worker (decode_phase)
     int parts[2] = { 1, 1 };
     int units[2] = { 0, 0 };
+    bool down_bands = false;
     PaddedCounter* cursor = nullptr;
 
     int phase = 0;
@@ -737,6 +738,36 @@ int decode_parts(int groups, int nw, bool split_ok)
     return best_p;
 }
 
+// A repeated expert can have up to eight GEMV rows including wide activations.
+// Split-K only reserves two rows of partials. Split the output instead, along
+// the existing 32-column AVX2 bands, without changing the dot products.
+bool nova_down_bands(const ForwardCtx& ctx, int top_k, int workers)
+{
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool enabled = [] {
+        const char* flag = std::getenv("EXL3_NOVA_WORKERS");
+        const char* avx2 = std::getenv("EXL3_NOVA_AVX2");
+        return flag && std::strcmp(flag, "1") == 0 && avx2 && std::strcmp(avx2, "1") == 0;
+    }();
+    if (!enabled || g_isa != Isa::Avx2Sk || workers != 11 || top_k != 10 ||
+        ctx.m_total < 2 || ctx.m_total > 5) return false;
+
+    const MoeCpuLayer& layer = *ctx.layer;
+    if (layer.hidden_size != 768 || layer.interm_size != 4096 || !layer.gates.empty()) return false;
+    bool repeated = false;
+    for (int j = 0; j < ctx.num_chunks; ++j)
+    {
+        const Chunk& ch = ctx.chunks[j];
+        const MoeCpuMatrix& mat = layer.downs[ch.expert];
+        if (mat.k != 4096 || mat.n != 768 || mat.bits != 2 || mat.hb || !mat.swz) return false;
+        repeated |= ch.m > 1;
+    }
+    return repeated;
+#else
+    return false;
+#endif
+}
+
 void decode_phase(void* vctx, int worker, int num_workers)
 {
     ForwardCtx& c = *static_cast<ForwardCtx*>(vctx);
@@ -813,7 +844,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
         int prep_j = -1;
         run_units([&](int id)
         {
-            const int gid = id / P;
+            const int gid = c.down_bands ? id / 4 : id / P;
             const int j = gid / nb;
             const int b = gid % nb;
             const Chunk& ch = c.chunks[j];
@@ -828,7 +859,15 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 prep_j = j;
             }
             float* tout = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
-            if (P == 1)
+            if (c.down_bands)
+            {
+                // Each unit owns a disjoint pair of 16-column tiles. Fold its
+                // rows before releasing the block to the last arriving unit.
+                const int t = b * 8 + (id % 4) * 2;
+                run_rows(mat, s.pd, tout, t, t + 2);
+                fold_rows(tout, s.pd, ch.m, H, t * 16, (t + 2) * 16);
+            }
+            else if (P == 1)
                 run_rows(mat, s.pd, tout, b * 8, b * 8 + 8);
             else
             {
@@ -839,8 +878,11 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 if (c.grp_done_d[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
                 active_tier_desc().finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
             }
-            fold_rows(tout, s.pd, ch.m, H, b * 128, b * 128 + 128);
-            if (c.out_done[b].fetch_add(1, std::memory_order_acq_rel) == nc - 1)
+            if (!c.down_bands) fold_rows(tout, s.pd, ch.m, H, b * 128, b * 128 + 128);
+            // All four bands of every chunk must be visible before applying
+            // the 128-column transform and accumulating experts in order.
+            const int arrivals = c.down_bands ? nc * 4 : nc;
+            if (c.out_done[b].fetch_add(1, std::memory_order_acq_rel) == arrivals - 1)
                 decode_out_block(c, b * 128, false);
         });
     }
@@ -1265,6 +1307,13 @@ void forward_layer_raw(
         ctx.parts[1] = decode_parts(static_cast<int>(num_grp_d), nw, ok_d);
         ctx.units[0] = static_cast<int>(num_grp_gu) * ctx.parts[0];
         ctx.units[1] = static_cast<int>(num_grp_d) * ctx.parts[1];
+        if (!ok_d && nova_down_bands(ctx, top_k, nw))
+        {
+            static const int logged = std::fprintf(stderr, " -- Nova AVX2 active | 32-column expert bands\n");
+            (void) logged;
+            ctx.down_bands = true;
+            ctx.units[1] = static_cast<int>(num_grp_d) * 4;
+        }
         // Split-K slices' raw accumulators, indexed by unit
         if (ctx.parts[0] > 1 || ctx.parts[1] > 1)
         {
