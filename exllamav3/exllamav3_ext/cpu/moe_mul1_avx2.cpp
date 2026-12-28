@@ -1,6 +1,8 @@
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 
 #include "moe_mul1_avx2_planar.h"
+#include <cstdio>
+#include <cstdlib>
 
 namespace exl3_moe_cpu {
 
@@ -405,6 +407,123 @@ M1_ALWAYS_INLINE __m256i avx2_bytesum16(__m256i st, const Avx2PairConsts& C)
     return _mm256_add_epi16(_mm256_maddubs_epi16(lo, C.one8), _mm256_maddubs_epi16(hi, C.one8));
 }
 
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Nova: optional Zen 2 specialization for NemoChonk's two integer 2-bit projections.
+// Keep the tier, worker layout and original activation buffers intact.
+bool nova_avx2_enabled()
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXL3_NOVA_AVX2");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// Two states 16 bits apart share one complete dword. In the tensor-core order
+// those are rows r and r+2, with r+2 in the low half. Both column halves use
+// the same activation pair. The input permutation is local to this GEMV.
+template <int Rows, int j = 0>
+M1_TARGET_AVX2
+M1_ALWAYS_INLINE void nova_plane(__m256i prev, __m256i cur, const int32_t* x, int kh,
+                                __m256i (&acc)[Rows][2], const Avx2PairConsts& C)
+{
+    if constexpr (j < 8)
+    {
+        constexpr int half = j & 1;
+        constexpr int r = (j / 2) % 2 + 8 * (j / 4);
+        constexpr int shift = row_shift<2, false, r + 2>(half * 8);
+        static_assert(row_shift<2, false, r>(half * 8) == shift + 16);
+        __m256i st = cur;
+        if constexpr (shift)
+            st = _mm256_or_si256(_mm256_srli_epi32(cur, shift), _mm256_slli_epi32(prev, 32 - shift));
+
+        // Same mul1 bytesum as avx2_bytesum16. Sum the low two bytes with
+        // shift/mask/add to leave a multiply slot free for the dot product.
+        const __m256i lo = _mm256_mullo_epi16(st, C.c1);
+        const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(st, C.c1), _mm256_mullo_epi16(st, C.c2));
+        const __m256i low_sum = _mm256_add_epi16(_mm256_srli_epi16(lo, 8),
+                                                 _mm256_and_si256(lo, _mm256_set1_epi16(255)));
+        const __m256i w = _mm256_add_epi16(low_sum, _mm256_maddubs_epi16(hi, C.one8));
+        #pragma GCC unroll 4
+        for (int i = 0; i < Rows; ++i)
+        {
+            const __m256i xs = _mm256_set1_epi32(x[i * kh + (r / 8) * 4 + (r & 1)]);
+            acc[i][half] = _mm256_add_epi32(acc[i][half], _mm256_madd_epi16(w, xs));
+        }
+        if constexpr (half)
+        {
+            // Compiler dependencies only. Limit the number of live partial
+            // sums across an unrolled pair without a hardware fence.
+            for (int i = 0; i < Rows; ++i)
+                __asm__("" : "+x"(acc[i][0]), "+x"(acc[i][1]));
+        }
+        nova_plane<Rows, j + 1>(prev, cur, x, kh, acc, C);
+    }
+}
+
+template <int Rows>
+M1_TARGET_AVX2
+M1_NOINLINE void nova_k2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1,
+                         const KSlice* ks)
+{
+    const int tiles_k = mat.k / 16, kh = mat.k / 2;
+    const int kt0 = ks ? ks->kt0 : 0, kt1 = ks ? ks->kt1 : tiles_k;
+    const Avx2PairConsts C {
+        _mm256_set1_epi16(static_cast<short>(MUL1_MULT & 0xffff)),
+        _mm256_set1_epi16(static_cast<short>(MUL1_MULT >> 16)),
+        _mm256_set1_epi8(1)
+    };
+
+    // Each group of four signed i16 activations becomes [2, 0, 3, 1].
+    // At most 32 KiB, bounded by the dispatch below. Shuffle only our K slice.
+    alignas(32) int32_t pairs[Rows * (4096 / 2)];
+    const __m256i order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        4, 5, 0, 1, 6, 7, 2, 3, 12, 13, 8, 9, 14, 15, 10, 11));
+    for (int i = 0; i < Rows; ++i)
+        for (int k = kt0; k < kt1; ++k)
+        {
+            const int off = i * kh + k * 8;
+            const __m256i src = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in.splat_pair + off));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(pairs + off), _mm256_shuffle_epi8(src, order));
+        }
+
+    // One 16-column tile at a time within the original interleaved band.
+    for (int tn = tn0; tn < tn1; ++tn)
+    {
+        __m256i acc[Rows][2] = {};
+        const uint16_t* base = mat.trellis + (static_cast<size_t>(tn / 2) * tiles_k + kt0) * 64 + (tn % 2) * 32;
+        for (int k = kt0; k < kt1; ++k)
+        {
+            const int32_t* x = pairs + k * 8;
+            __m256i ab[2];
+            avx2_load_planar<2, false>(base + (k - kt0) * 64, ab);
+            const __m256i prev = _mm256_permutevar8x32_epi32(ab[1], _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6));
+            nova_plane<Rows>(prev, ab[0], x, kh, acc, C);
+            for (int i = 0; i < Rows; ++i)
+                __asm__("" : "+x"(ab[0]), "+x"(ab[1]) : "x"(acc[i][0]), "x"(acc[i][1]));
+            nova_plane<Rows>(ab[0], ab[1], x + 2, kh, acc, C);
+        }
+
+        for (int i = 0; i < Rows; ++i)
+            for (int h = 0; h < 2; ++h)
+            {
+                if (ks)
+                {
+                    int32_t* dst = ks->raw + i * 128 + (tn - ks->n_base) * 16 + h * 8;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), acc[i][h]);
+                }
+                else
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* dst = tout + static_cast<size_t>(i) * mat.n + tn * 16 + h * 8;
+                    _mm256_storeu_ps(dst, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][h]), _mm256_set1_ps(scale), corr));
+                }
+            }
+    }
+}
+#endif
+
 // splat_pair: this tile's 8 pairs of the first token row, rows kh apart
 template <int bits, int Rows, bool hb = false, int p = 0>
 M1_TARGET_AVX2
@@ -591,6 +710,21 @@ void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, 
     }
     if (mat.swz && in.splat_pair)
     {
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (mat.bits == 2 && ((mat.k == 768 && mat.n == 4096) || (mat.k == 4096 && mat.n == 768))
+            && nova_avx2_enabled())
+        {
+            static const int logged = std::fprintf(stderr, " -- Nova AVX2 2-bit expert kernel active\n");
+            (void)logged;
+            switch (m)
+            {
+                case 1: nova_k2<1>(mat, in, tout, tn0, tn1, ks); return;
+                case 2: nova_k2<2>(mat, in, tout, tn0, tn1, ks); return;
+                case 3: nova_k2<3>(mat, in, tout, tn0, tn1, ks); return;
+                case 4: nova_k2<4>(mat, in, tout, tn0, tn1, ks); return;
+            }
+        }
+#endif
         #define AVX2_SWZ2P_ROWS(B) \
             switch (m) { \
                 case 1: avx2_swz2_pair<B, 1>(mat, in, tout, tn0, tn1, ks); return; \

@@ -8,7 +8,7 @@ The local release tag is `nova-v1.7.6.2`. Python retains the upstream version so
 
 ## Build and test
 
-Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
+Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. Only the optional [AVX2 experiment](#optional-avx2-expert-kernel-on-linux) requires rebuilding the native extension. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-12.8 CXX=g++-13
@@ -90,6 +90,27 @@ The feature requires the fused NemoChonk decoder, CPU overlap, and swaps between
 * For three to five verification rows, [2-bit mul1 expert kernels](EXPERTS.md) specialize the 768 → 4096 → 768 projection and clamped squared ReLU. The weights, intermediate precision and order of expert contributions are preserved. The switch above enables this path when `verify_moe.so` is present and the layer qualifies. Look for `2-bit expert verification` and the row count. Other shapes, explicit native tile or split overrides and missing libraries keep the native cooperative kernels.
 
 For an A/B test, set `EXL3_NOVA_VERIFY_MOE=0` before starting a new process to retain verification graphs with the original expert kernels. Unset that override to restore automatic selection. The graphs reserve GPU memory and take time to capture. Compare cold and warmed sessions separately. After building, use `EXL3_NOVA_VERIFY=1 python3 nova/checks/check_verify.py` for graph ordering and attention checks and `EXL3_NOVA_VERIFY=1 python3 nova/checks/check_verify_moe.py` for expert comparisons.
+
+## Optional AVX2 expert kernel on Linux
+
+On x86-64 Linux with AVX2, [the two-bit CPU experiment](AVX2.md) covers the 768 × 4096 and 4096 × 768 swizzled integer mul1 projections. It works with both automatic AVX2 tiers and the normal worker selection. The setting is off by default. An upstream wheel lacks this code, even if its Python version matches. The companion CUDA build above remains separate.
+
+From this checkout in an activated build environment with PyTorch and CUDA, build a private native extension for the RTX 3090. Keep its directory ahead of installed wheels in both the server and worker Python paths.
+
+```bash
+export CUDA_HOME=/usr/local/cuda-12.8 CXX=g++-13 CUDAHOSTCXX=g++-13
+export PATH="$CUDA_HOME/bin:$PATH"
+export TORCH_CUDA_ARCH_LIST=8.6 MAX_JOBS=7
+native_dir="$PWD/nova/local/native"
+CFLAGS=-g0 CXXFLAGS=-g0 python3 setup.py build_ext \
+    --build-lib "$native_dir/lib" --build-temp "$native_dir/build"
+export PYTHONPATH="$native_dir/lib:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python3 nova/checks/check_avx2.py
+source nova/sm86.env
+export EXL3_NOVA_AVX2=1
+```
+
+The check launches separate CPU processes and compares 360 complete expert forwards. Add `--benchmark` to also run ten throughput probes per setting with 11 CPU workers. It requires a native build containing the switch. The first eligible kernel call logs `Nova AVX2 2-bit expert kernel active` once per process. The probe can trigger that message. Check the worker startup line for `avx2` or `avx2-splitk` to confirm the selected tier. To return to the normal kernel in the same build, unset `EXL3_NOVA_AVX2` and restart the worker. To return to a previously installed extension, also remove the private build directory from the import path and restart the server.
 
 ## Optional GPU expert allocation by layer
 
