@@ -35,6 +35,26 @@ def _routes(n, count):
         yield torch.randint(-1, count + 36, (n, 10))
 
 
+def _cases(n, count, x, rw):
+    for i, ids in enumerate(_routes(n, count)):
+        x.normal_(0., (0., .01, .1, .75)[i % 4])
+        rw.uniform_(0., .25)
+        if i % 2:
+            rw[:, 2] = 0
+        yield ids
+
+    # A down-projection warp now stores up to four rows. Exercise every
+    # run length, including a partial second warp and non-adjacent slots.
+    rw.fill_(.125)
+    for length in range(1, 9):
+        x.normal_(0., .1)
+        ids = torch.full((n, 10), count)
+        ids[1, 9] = 0
+        ids[0, 4:4 + min(4, length)] = count - 1
+        ids[-1, 4:4 + max(0, length - 4)] = count - 1
+        yield ids
+
+
 def _check(n, up, down):
     count = up.num_linears
     slots = n * 10
@@ -63,12 +83,8 @@ def _check(n, up, down):
     with torch.cuda.graph(graph, stream=stream):
         moe.capture(stream, args)
     cases = 0
-    for i, ids in enumerate(_routes(n, count)):
-        x.normal_(0., (0., .01, .1, .75)[i % 4])
+    for i, ids in enumerate(_cases(n, count, x, rw)):
         sel.copy_(ids)
-        rw.uniform_(0., .25)
-        if i % 2:
-            rw[:, 2] = 0
         # Poison stale scratch and compare only the slots actually selected.
         cfg.out_bszn.fill_(float("nan"))
         cfg.interm_a.fill_(float("nan"))

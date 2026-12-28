@@ -2,6 +2,8 @@
 
 [Runtime settings](README.md#optional-verification-graphs-on-sm86) · [Previous verification work](VERIFY.md)
 
+This report covers the first Nova GPU expert implementation. The [follow-up measurements](GPU.md) cover the revised decoder and the smaller down-projection blocks.
+
 **Four-proposal verification averaged 15.30 ms before and 14.43 ms after (-5.7%).** The overall generation rate changed by +3.2% when the draft schedule was fixed and by +2.4% on ordinary requests. The switch stays off by default.
 
 ## What changed
@@ -12,7 +14,7 @@ A diagnostic Nsight Systems trace forced four proposed tokens per round. Across 
 
 The original tensor operation uses eight or fewer activation rows in a 16-row operand. The new kernel puts a full 16-column weight tile there and uses the eight-column operand for the activation rows. Each warp evaluates the tile with one inline PTX matrix multiply instead of two. Both compiled projections contain the Ampere instruction `HMMA.16816.F32`. The kernel retains the four-way reduction over the input dimension, the mul1 correction, the half-precision rounding before the activation, and the eight-warp order for adding expert outputs.
 
-Each block owns 128 columns for a group of slots routed to the same expert. The up projection uses shared memory and runs the activation and rotation within the block. It avoids the old global intermediate and completion counters. The down projection runs before a small reduction kernel. CUDA stream ordering keeps the results visible to that reduction. Routing, the mapping from logical to physical expert slots, CPU submissions, CPU collection and cache updates still run as before.
+In this first implementation, each block owns 128 columns for a group of slots routed to the same expert. The up projection uses shared memory and runs the activation and rotation within the block. It avoids the old global intermediate and completion counters. The down projection runs before a small reduction kernel. CUDA stream ordering keeps the results visible to that reduction. Routing, the mapping from logical to physical expert slots, CPU submissions, CPU collection and cache updates still run as before.
 
 Only three to five verification rows qualify, corresponding to two to four proposals plus one target token. The one-proposal and 15-token copy paths keep the previous kernels. Fallbacks cover other quantizations, dimensions, bias, activation functions, unsupported tables, explicit native geometry overrides and a missing companion library. The experiment uses the existing `EXL3_NOVA_VERIFY=1` setting. With verification enabled, set `EXL3_NOVA_VERIFY_MOE=0` before import to keep the previous graph implementation alone.
 

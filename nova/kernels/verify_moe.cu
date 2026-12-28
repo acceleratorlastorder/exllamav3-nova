@@ -10,11 +10,23 @@ using namespace exl3_moe_coop_ns;
 constexpr int H = 768, I = 4096, TOP = 10;
 static_assert(ROWS == 8 && THREADS == 512);
 
-__device__ __forceinline__ float4 sum4(const float4* sums) {
+// Two consecutive groups of four 16-bit trellis windows start eight bits
+// apart. Share each shifted word between the two groups. Selecting bytes
+// 1 and 2 and two zero bytes gives exactly (word >> 8) & 0xffff.
+__device__ __forceinline__ void decode(uint32_t a, uint32_t v, int lane, FragB& f0, FragB& f1) {
+    const uint32_t z = __funnelshift_r(v, a, ((~(lane << 3)) & 8) << 1);
+    const uint32_t t1 = z >> 2, t2 = z >> 4, t3 = z >> 6;
+    exl3_gemv_ns::decode8<102>(
+        __byte_perm(t3, 0, 0x4421), __byte_perm(t2, 0, 0x4421),
+        __byte_perm(t1, 0, 0x4421), __byte_perm(z, 0, 0x4421),
+        t3 & 0xffff, t2 & 0xffff, t1 & 0xffff, z & 0xffff, f0, f1);
+}
+
+template <int Cols> __device__ __forceinline__ float4 sum4(const float4* sums) {
     float4 a = {};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float4 v = sums[i * ROWS * 32];
+        float4 v = sums[i * ROWS * (Cols / 4)];
         a.x += v.x;
         a.y += v.y;
         a.z += v.z;
@@ -23,17 +35,19 @@ __device__ __forceinline__ float4 sum4(const float4* sums) {
     return a;
 }
 
-// Each block handles one group of 128 columns for the slots of one
-// expert. Four pairs of warps split K in the same order as the native
-// wide kernel. Each warp handles 64 columns. No block owns a partial
-// column group, so the up step needs no inter-block completion counters.
-template <bool Up> __global__ __launch_bounds__(256, 3) void project(const MoeCoopParams p) {
+// Keep the four K splits in native order. Up needs a complete 128-column
+// group per block for the two Hadamards. Down can spread its 768 columns
+// over 24 smaller blocks per expert, with one warp per K split.
+template <bool Up> __global__ __launch_bounds__(Up ? 256 : 128, 4) void project(const MoeCoopParams p) {
     constexpr int K = Up ? H : I;
     constexpr int N = Up ? I : H;
-    constexpr int steps = K / 64, PFETCH = 2;
-    static_assert(steps % PFETCH == 0);
-    const int group = blockIdx.x % (N / 128);
-    const int run = blockIdx.x / (N / 128);
+    constexpr int steps = K / 64, PFETCH = 4;
+    constexpr int W = Up ? 64 : 32;    // columns per warp
+    constexpr int NW = Up ? 2 : 1;     // warps per K split
+    constexpr int Cols = W * NW;
+    static_assert(steps % PFETCH == 0 && N % Cols == 0);
+    const int group = blockIdx.x % (N / Cols);
+    const int run = blockIdx.x / (N / Cols);
     if (run >= p.runs[0])
         return;
     const int start = p.runs[2 + run];
@@ -41,45 +55,48 @@ template <bool Up> __global__ __launch_bounds__(256, 3) void project(const MoeCo
     const int* slots = p.runs + 3 + p.slots_max + start;
     const int local = int(p.sel[slots[0]]);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int wk = warp / 2, wn = warp % 2;
+    const int wk = warp / NW, wn = warp % NW;
     const int r = lane >> 2, q = lane & 3;
     const half2* input = (const half2*)(Up ? p.had_u : p.act_out);
     // All lanes must participate in every MMA. Reuse a valid slot for
     // padding rows and discard their results when writing shared memory.
     const int a_base = (r < n ? slots[r] : slots[0]) * (K / 2) + wk * (K / 8) + q;
     const auto* weights = reinterpret_cast<const uint32_t*>((Up ? p.u_trellis : p.d_trellis)[local]);
-    const auto* b = weights + wk * steps * N + group * 128 + wn * 64 + lane;
+    const auto* b = weights + wk * steps * N + group * Cols + wn * W + lane;
     const int prev = ((lane >> 1) + 15) & 15;
-    float4 acc[4] = {};
+    float4 acc[W / 16] = {};
     float sa = 0.f;
-    uint32_t cache[PFETCH][2];
+    uint32_t cache[PFETCH][W / 32];
 #pragma unroll
     for (int i = 0; i < PFETCH; ++i) {
-        cache[i][0] = __ldcs(b + i * N);
-        cache[i][1] = __ldcs(b + i * N + 32);
+#pragma unroll
+        for (int j = 0; j < W / 32; ++j)
+            cache[i][j] = __ldcs(b + i * N + j * 32);
     }
 #pragma unroll 1
     for (int base = 0; base < steps; base += PFETCH) {
 #pragma unroll
         for (int d = 0; d < PFETCH; ++d) {
             const int i = base + d;
-            const uint32_t bw[2] = {cache[d][0], cache[d][1]};
-            if (i + PFETCH < steps) {
-                cache[d][0] = __ldcs(b + (i + PFETCH) * N);
-                cache[d][1] = __ldcs(b + (i + PFETCH) * N + 32);
+            uint32_t bw[W / 32];
+#pragma unroll
+            for (int j = 0; j < W / 32; ++j) {
+                bw[j] = cache[d][j];
+                if (i + PFETCH < steps)
+                    cache[d][j] = __ldcs(b + (i + PFETCH) * N + j * 32);
             }
             const half2 a0 = input[a_base + 8 * i];
             const half2 a2 = input[a_base + 8 * i + 4];
             const float2 f = __half22float2(a0), g = __half22float2(a2);
             sa += (f.x + f.y) + (g.x + g.y);
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
+            for (int t = 0; t < W / 16; ++t) {
                 uint32_t u = bw[t / 2];
                 int off = (t % 2) * 16;
                 uint32_t a = __shfl_sync(0xffffffffu, u, off + prev);
                 uint32_t v = __shfl_sync(0xffffffffu, u, off + (lane >> 1));
                 FragB f0, f1;
-                exl3_gemv_ns::dq8_regs_2bits<102>(a, v, lane << 3, f0, f1);
+                decode(a, v, lane, f0, f1);
                 const uint32_t bits0 = *reinterpret_cast<const uint32_t*>(&a0),
                                bits2 = *reinterpret_cast<const uint32_t*>(&a2);
                 // Native GEMV puts the activation rows in a 16-row A operand
@@ -98,29 +115,33 @@ template <bool Up> __global__ __launch_bounds__(256, 3) void project(const MoeCo
     }
     sa += __shfl_xor_sync(0xffffffffu, sa, 1);
     sa += __shfl_xor_sync(0xffffffffu, sa, 2);
-    __shared__ float4 sums[4 * ROWS * 32];
+    __shared__ float4 sums[4 * ROWS * Cols / 4];
     // A lane now owns columns r and r+8 for rows 2*q and 2*q+1.
     // Broadcast the native mul1 row corrections to these output lanes.
     const float bias0 = -10.3828125f * __shfl_sync(0xffffffffu, sa, q * 8);
     const float bias1 = -10.3828125f * __shfl_sync(0xffffffffu, sa, q * 8 + 4);
-    float* partial = reinterpret_cast<float*>(sums) + (wk * ROWS + 2 * q) * 128 + wn * 64 + r;
+    float* partial = reinterpret_cast<float*>(sums) + (wk * ROWS + 2 * q) * Cols + wn * W + r;
     if (2 * q < n) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < W / 16; ++j) {
             partial[j * 16] = fmaf(0.00676727294921875f, acc[j].x, bias0);
             partial[j * 16 + 8] = fmaf(0.00676727294921875f, acc[j].z, bias0);
             if (2 * q + 1 < n) {
-                partial[128 + j * 16] = fmaf(0.00676727294921875f, acc[j].y, bias1);
-                partial[128 + j * 16 + 8] = fmaf(0.00676727294921875f, acc[j].w, bias1);
+                partial[Cols + j * 16] = fmaf(0.00676727294921875f, acc[j].y, bias1);
+                partial[Cols + j * 16 + 8] = fmaf(0.00676727294921875f, acc[j].w, bias1);
             }
         }
     }
     __syncthreads();
-    if (warp >= n)
+    // One thread per output float4. Up has a full warp per row, while
+    // four down rows can share a warp because the reduction is separate.
+    static_assert(ROWS * (Cols / 4) <= 4 * NW * 32);
+    const int row = threadIdx.x / (Cols / 4);
+    if (row >= n)
         return;
-    const int col = group * 128 + 4 * lane;
-    const int off = slots[warp] * N + col;
-    float4 v = sum4(sums + warp * 32 + lane);
+    const int col = group * Cols + 4 * (threadIdx.x % (Cols / 4));
+    const int off = slots[row] * N + col;
+    float4 v = sum4<Cols>(sums + threadIdx.x);
     if constexpr (Up) {
         // Preserve the native half-precision intermediate exactly, including
         // the rounding point before the output and input Hadamard transforms.
@@ -224,8 +245,8 @@ nova_experts(cudaStream_t stream, int n, int count, float limit, const half* inp
     int slots = n * TOP;
     p.slots_max = slots;
     exl3_moe_coop_rot_kernel<<<(slots * 6 + 15) / 16, 512, 0, stream>>>(p);
-    project<true><<<slots * 32, 256, 0, stream>>>(p);
-    project<false><<<slots * 6, 256, 0, stream>>>(p);
+    project<true><<<slots * (I / 128), 256, 0, stream>>>(p);
+    project<false><<<slots * (H / 32), 128, 0, stream>>>(p);
     reduce<<<n * 6, 256, 0, stream>>>(p);
     return int(cudaPeekAtLastError());
 }

@@ -16,6 +16,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [Two-bit expert projections](EXPERTS.md) | Included in verification graphs | Four-token verification took 5.7% less time across 826 rounds. Generation rose 3.2% in 44 matched replays against the previous graph implementation. Set `EXL3_NOVA_VERIFY_MOE=0` to compare with the original kernels. |
 | [GPU allocation by layer](HANDOFF.md) | `EXL3_NOVA_BALANCE=1` | Optional with verification. Matched generation improved 1.8%. Ordinary throughput rose 0.9% overall, with opposite results in the two run orders. Budget an extra 80 MiB on the tested split. |
 | [AVX2 CPU experts](AVX2.md) | `EXL3_NOVA_AVX2=1` | Requires a native rebuild. Split-K throughput improved 8.9%, matched generation changed +0.9% and ordinary generation changed +3.1%. |
+| [Revised SM86 expert kernels](GPU.md) | Included in verification graphs | GPU projections took 10.7% less time across 28 layers. Matched generation changed +0.34%, ordinary generation +1.51% and 20 extra prompts +0.50%. The wait before collecting CPU results varied between traces. |
 
 ## Fresh 32K prefill
 
