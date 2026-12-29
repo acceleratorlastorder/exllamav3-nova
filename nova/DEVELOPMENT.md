@@ -1,6 +1,8 @@
 # Nova development branch
 
-`nova-dev` starts at `nova` commit `e6690986`. It carries selected changes from upstream development and open pull requests on top of Nova's ExLlamaV3 1.7.6 code. The two performance experiments default to off. The correctness changes apply whenever their code runs.
+`nova-dev` starts at `nova` commit `e6690986`. It carries selected changes from upstream development and open pull requests on top of Nova's ExLlamaV3 1.7.6 code. The performance experiments default to off. The correctness changes apply whenever their code runs.
+
+The [prompt vocabulary trial](PROMPT_VOCAB.md) covers the latest long-context generation change, raw paired measurements and sampler recovery checks.
 
 ## Changes under evaluation
 
@@ -11,6 +13,8 @@
 | [#851](https://github.com/turboderp-org/exllamav3/pull/851) · `5a1404b7` | Sum Split-K partials in slice order in the upstream kernel and in Nova's separate SM86 short projections. | Active after native rebuild |
 | [#856](https://github.com/turboderp-org/exllamav3/pull/856) · `b625db04` | Send a prompt match to the target verifier before calling the MTP head. Repair the skipped cache position and accepted prefix in one pass. | `EXL3_NOVA_PREDRAFT=1` to enable |
 | [#551](https://github.com/turboderp-org/exllamav3/pull/551) · `0865d9ea` | Group GDN checkpoint transfers, cap pinned host storage per process and wait for each contributing stream before publishing a checkpoint. | `EXL3_NOVA_STASH_MB=512` for a 512 MiB budget |
+| [Nova prompt vocabulary](PROMPT_VOCAB.md) · `0e93db2d` | Refresh the sparse MTP vocabulary before the first proposal when the new text prompt provides enough observations. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
+| [#746](https://github.com/turboderp-org/exllamav3/pull/746) · `30f481c5` | Report sampler and filter failures to the affected job and allow other jobs to continue. | Active |
 
 The prompt path requires single-sequence NemoChonk with Nova sparse MTP, a four-token draft and a 15-token hybrid window. It proposes only spans fully contained in the prompt. A four-token match is sufficient to resume near a recent verified copy following an edit. Every proposal still goes through target verification. Adaptive draft depth, images, constraints, forced output and stateful samplers disable this shortcut.
 
@@ -26,9 +30,10 @@ bash nova/check.sh --splitk
 python3 -m pytest -q tests/kernels/gemm/test_exl3_gemm_shapes.py -k splitk_deterministic
 export EXL3_NOVA_PREDRAFT=1
 export EXL3_NOVA_STASH_MB=512
+export EXL3_NOVA_PROMPT_VOCAB=1
 ```
 
-Unset either variable and restart the test worker to disable that experiment. Returning to stable Nova also requires its matching native extension.
+Unset the corresponding variable and restart the test worker to disable an experiment. Returning to stable Nova also requires its matching native extension.
 
 For the copy benchmark, use a warmed private TabbyAPI instance with a loopback base URL ending in `/v1`, the NemoChonk chat template and no authentication. Set `TABBY_URL` and `MODEL` for the instance. Run each order on both builds, reversing which build goes first for the second round.
 
@@ -43,7 +48,7 @@ The [runner](bench_copy.py) seeds the beginning of the answer and checks the nex
 
 NemoChonk Nano 95B A7B EXL3 2.12 bpw ran on one 24 GiB RTX 3090 with CPU expert offload, TabbyAPI `263a7408`, 262,144 context tokens, Q4/Q4 KV, FP32 recurrent state, one sequence and temperature zero. All timed prompts used a fresh cache salt. Generation rates divide total output tokens by summed completion time, including reasoning. Prefill rates use the median request. Warm-ups and cache checks are excluded.
 
-### Combined build
+### Initial combined build
 
 Compared with stable `e6690986`, revision `44880380` included both opt-in features and the rebuilt CUDA extension. Each engine started from the same routing data. We used two launches per engine, reversing prompt order in the second launch. The stable measurements preceded the combined build. The short output caps measure throughput and limit how much of an answer we can check.
 
