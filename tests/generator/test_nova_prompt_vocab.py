@@ -72,12 +72,50 @@ def test_first_draft_sees_current_prompt_once(monkeypatch, enabled):
         assert head.weight[0, head.member[9]] == 9
 
 
-@pytest.mark.parametrize("case", ["short", "healing", "resumed", "incomplete", "image", "cfg",
+@pytest.mark.parametrize("enabled", [False, True])
+def test_short_prompt_refreshes_a_warm_head_once(monkeypatch, enabled):
+    g, job, head = setup_job(monkeypatch, enabled)
+    job.sequences[0].sequence_ids = Sequence([9, 10])
+    assert len(job.sequences[0].sequence_ids) * head.prompt_weight < head.min_evidence
+    seen = []
+
+    def draft(results, width):
+        seen.append((g._sparse_flag, set(head.cols[:head.n_active].tolist())))
+
+    g.iterate_draftmodel_mtp_gen = draft
+    g.iterate()
+    g.iterate()
+    assert seen == [(True, {1, 2, 3, 9, 10} if enabled else {1, 2})] * 2
+    assert head.rebuilds == (2 if enabled else 1)
+    assert head.observed == 5 and job.sparse_head_seeded == enabled
+    job.sequences[0].sequence_ids = Sequence([9, 10, 9])
+    g._sparse_head_update([job], [1])
+    assert head.since_rebuild == 1
+    head._flush()
+    assert head.counts[[3, 9, 10]].tolist() == [1, 1.25 if enabled else 0.5, 0.25]
+
+
+@pytest.mark.parametrize("size", [31, 32])
+def test_cold_head_still_requires_prompt_evidence(monkeypatch, size):
+    _, job, head = setup_job(monkeypatch)
+    head.min_evidence = 8
+    assert not head.ready
+    job.sequences[0].sequence_ids = Sequence([9] * size)
+    assert nova_draft.prime_prompt(head, job) == (size == 32)
+    assert head.ready == (size == 32)
+    assert head.observed == 5
+    assert head.rebuilds == (2 if size == 32 else 1)
+
+
+@pytest.mark.parametrize("case", ["suspended", "empty", "healing", "resumed", "incomplete", "image", "cfg",
                                    "disabled", "zero_weight", "adapter", "no_carry", "seeded"])
 def test_ineligible_job_leaves_pending_observations_alone(monkeypatch, case):
     _, job, head = setup_job(monkeypatch)
-    if case == "short":
+    if case == "suspended":
+        head.mode_sparse = False
         job.sequences[0].sequence_ids = Sequence([9] * 7)
+    elif case == "empty":
+        job.sequences[0].sequence_ids = Sequence([])
     elif case == "healing":
         job.new_tokens = -1
     elif case == "resumed":

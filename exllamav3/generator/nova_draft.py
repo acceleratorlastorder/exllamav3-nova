@@ -32,16 +32,16 @@ def for_job(generator, job):
 def prime_prompt(head, job):
     """Make a new text prompt available to the MTP head before its first lookup.
 
-    Prompt weight does not advance the normal generated-token rebuild counter.
-    Require enough evidence for the prompt alone to populate the sparse head.
-    Use the same frequency, replacement and device logic as ordinary maintenance.
+    A cold or suspended head needs enough evidence from the prompt alone.
+    Once the sparse head is in use, even a short prompt can supply missing
+    identifiers. Keep the usual replacement policy and generated-token cadence.
     """
     if (job.sparse_head_seeded or job.new_tokens != 0 or job.mtp_last_hidden is None
             or len(job.sequences) != 1 or job.embeddings or not job.is_prefill_done()
             or not head.enabled or head.linear.lora_a_tensors or head.prompt_weight <= 0):
         return False
     ids = job.sequences[0].sequence_ids
-    if len(ids) * head.prompt_weight < head.min_evidence:
+    if not len(ids) or (len(ids) * head.prompt_weight < head.min_evidence and not head.ready):
         return False
     head.observe(ids.torch(), head.prompt_weight)
     head.since_rebuild = max(head.since_rebuild, head.rebuild_interval)
