@@ -141,6 +141,29 @@ export EXL3_NOVA_DRAFT_GRAPH=1
 
 The first eight eligible draft steps warm up the ordinary path. Look for `Nova SM86 active | MTP draft graphs` after capture. The tested path uses a single SM86 device, a fully GPU-resident draft block, one sequence and one token per call. The target model may offload experts to the CPU. Unsupported shapes, LoRA calls, alternate streams and `EXL3_GRAPHS=0` keep the ordinary forward path. Unset `EXL3_NOVA_DRAFT_GRAPH` and restart the worker to turn it off.
 
+## Optional short split-K kernels on SM86
+
+The [short split-K experiment](SPLITK.md) uses the tensor cores on the RTX 3090 to process two to five input rows at once. It targets short EXL3 projections during speculative verification. The switch defaults to off and is independent of the MTP draft graphs.
+
+Rebuild the native extension using the [Linux build steps](#optional-avx2-expert-kernel-on-linux) and keep it on the import path. Run the checks and start the worker in the same shell.
+
+```bash
+export EXL3_NOVA_SPLITK=1
+bash nova/check.sh
+```
+
+Look for `Nova SM86 active | short Split-K` on the first eligible call. The tuner still chooses the tile size and number of splits. Only the tested combinations of dimensions, precisions and launch parameters use the new kernel. For other combinations the dispatch stays unchanged.
+
+The split partials are identical in the CUDA checks. The final sums can round differently depending on which block finishes last, which can affect generated text. Unset `EXL3_NOVA_SPLITK` and restart the worker to restore the original kernels.
+
+For an isolated comparison on an RTX 3090, run the following in the CUDA build environment with PyTorch installed. This compiles a standalone test against the checkout. It needs no model weights or installed Nova extension.
+
+```bash
+bash nova/check.sh --splitk --benchmark > splitk.csv
+```
+
+The test exercises all 17 layouts with two through five rows, including graph replay. It writes 15 interleaved CUDA event samples per case to the CSV file in microseconds per launch. Omit `--benchmark` to run just the numerical checks.
+
 ## Optional CPU and GPU handoff on SM86
 
 The [handoff experiment](SIGNAL.md) uses the same [native build steps](#optional-avx2-expert-kernel-on-linux) as the AVX2 extension. Rebuild from this revision before testing. The CPU kernel choice is independent. To try the handoff after setting the native import path, run the following in a dedicated shell.

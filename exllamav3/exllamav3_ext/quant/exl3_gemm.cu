@@ -14,6 +14,10 @@ namespace cg = cooperative_groups;
 #include "exl3_gemv_int8.cuh"
 #if !defined(USE_ROCM)
     #include "exl3_gemv_fp32.cuh"
+    #include "nova_splitk.cuh"
+    #include <cstdio>
+    #include <cstdlib>
+    #include <cstring>
 #endif
 #include "coop_autotune.cuh"
 #if defined(USE_ROCM)
@@ -400,6 +404,42 @@ int exl3_gemm_gr
         auto launch_tuned = [&] (const CoopAutotuneLaunch& cfg)
         {
 #if !defined(USE_ROCM)
+            // Keep the tuning cache and forced paths unchanged. Only replace
+            // compatible short launches, including the pointer recorded by graphs.
+            static const bool short_splitk = [] {
+                const char* value = std::getenv("EXL3_NOVA_SPLITK");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (short_splitk && cfg.non_coop && cc == CC_AMPERE && suh_ptr && svh_ptr)
+            {
+                auto plan = nova_splitk::choose(size_m, size_k, size_n, K, c_fp32, cb, half_k,
+                                               cfg.tag, cfg.block_dim, cfg.num_sms, cfg.concurrency);
+                if (plan.kernel)
+                {
+                    // A PTX-only build can JIT code compiled for an older ISA.
+                    // All specializations in this translation unit share that ISA.
+                    static thread_local int checked_device = -1;
+                    static thread_local bool supported = false;
+                    if (checked_device != device)
+                    {
+                        const auto* prop = at::cuda::getDeviceProperties(device);
+                        cudaFuncAttributes attrs{};
+                        cuda_check(cudaFuncGetAttributes(&attrs, (void*) plan.kernel));
+                        supported = prop->major == 8 && prop->minor == 6 && attrs.ptxVersion >= 80;
+                        checked_device = device;
+                    }
+                    if (supported)
+                    {
+                        static const int logged = std::fprintf(stderr, " -- Nova SM86 active | short Split-K\n");
+                        CoopAutotuneLaunch launch = cfg;
+                        launch.kernel = (void*) plan.kernel;
+                        launch.smem = plan.smem;
+                        CoopKernelAutotuner::launch_selected(launch, kernelArgs, smem_max, stream);
+                        add_graph_args(launch.kernel);
+                        return;
+                    }
+                }
+            }
             if (cfg.tag == 94)
             {
                 size_t csmem = cfg.smem >= 0 ? (size_t) cfg.smem : (size_t) smem_max;

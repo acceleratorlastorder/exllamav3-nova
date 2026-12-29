@@ -5,6 +5,25 @@ source nova/sm86.env
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 python="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
+nvcc="${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}"
+if [[ ! -x "$nvcc" ]]; then nvcc=$(command -v nvcc); fi
+flags=(-arch=sm_86 -O3 -std=c++17)
+if [[ -n "${CXX:-}" ]]; then flags+=(-ccbin "$CXX"); fi
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+run_splitk_check() {
+    local torch_include
+    torch_include=$("$python" -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "include")')
+    "$nvcc" "${flags[@]}" --use_fast_math --expt-relaxed-constexpr -lineinfo \
+        -Xcudafe --diag_suppress=20012 -Iexllamav3/exllamav3_ext -I"$torch_include" \
+        nova/checks/splitk/check_splitk.cu -o "$scratch/splitk"
+    "$scratch/splitk" "$@"
+}
+if [[ "${1:-}" == --splitk ]]; then
+    shift
+    run_splitk_check "$@"
+    exit
+fi
 "$python" -c 'import exllamav3, pathlib; assert pathlib.Path(exllamav3.__file__).resolve().parent == pathlib.Path("exllamav3").resolve()'
 "$python" nova/checks/guard_tests.py .
 "$python" nova/checks/check_streamed.py
@@ -30,12 +49,9 @@ fi
 if [[ "${EXL3_NOVA_WORKERS:-0}" == 1 ]]; then
     "$python" nova/checks/check_workers.py
 fi
-nvcc="${NVCC:-${CUDA_HOME:-/usr/local/cuda}/bin/nvcc}"
-if [[ ! -x "$nvcc" ]]; then nvcc=$(command -v nvcc); fi
-flags=(-arch=sm_86 -O3 -std=c++17)
-if [[ -n "${CXX:-}" ]]; then flags+=(-ccbin "$CXX"); fi
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+if [[ "${EXL3_NOVA_SPLITK:-0}" == 1 ]]; then
+    run_splitk_check
+fi
 for test in nova/checks/*.cu; do
     "$nvcc" "${flags[@]}" "$test" -o "$scratch/check"
     "$scratch/check"
