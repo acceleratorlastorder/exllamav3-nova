@@ -1,4 +1,4 @@
-> **Nova EXL3** · [SM86 build, settings and tests](nova/README.md) · Based on ExLlamaV3 v1.7.6. The original upstream guide follows.
+> **Nova EXL3 · nova-dev** · [Experimental changes and results](nova/DEVELOPMENT.md) · [SM86 build, settings and tests](nova/README.md) · Based on ExLlamaV3 v1.7.6. The original upstream guide follows.
 
 <p align="center">
   <img src="doc/logo.png" width="640" alt="Llama 3.1 8B Instruct quantization benchmark across bits per weight">
