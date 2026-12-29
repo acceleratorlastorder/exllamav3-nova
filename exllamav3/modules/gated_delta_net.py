@@ -1600,8 +1600,14 @@ class GatedDeltaNet(Module):
                 recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
                 slots_scan = recurrent_slots
             out = None
-            for t0 in range(0, seqlen, sub_seq):
+            # Only the recurrent layers need a stop at the last complete page.
+            # Keep attention, experts and the draft model on a single pass.
+            checkpoint = params.get("_nova_checkpoint")
+            t0 = 0
+            while t0 < seqlen:
                 t1 = min(t0 + sub_seq, seqlen)
+                if checkpoint is not None and t0 < checkpoint.boundary < t1:
+                    t1 = checkpoint.boundary
                 xs = x[:, t0:t1]
                 if not xs.is_contiguous():
                     xs = xs.contiguous()
@@ -1614,6 +1620,9 @@ class GatedDeltaNet(Module):
                     out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
                 out[:, t0:t1].copy_(osub)
                 del osub
+                if checkpoint is not None and t1 == checkpoint.boundary:
+                    checkpoint.capture(layer_instance, rsl)
+                t0 = t1
             x = out
         else:
             x = self._forward_chunk(

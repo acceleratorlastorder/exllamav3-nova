@@ -21,6 +21,7 @@ from ..util import profile_opt
 
 
 _nova_mtp_boundary = os.environ.get("EXL3_NOVA_MTP_BOUNDARY") == "1"
+_nova_inline_checkpoint = os.environ.get("EXL3_NOVA_INLINE_CHECKPOINT") == "1"
 
 
 class NonFiniteLogits(RuntimeError):
@@ -1566,6 +1567,7 @@ class Job:
 
             # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint
             recurrent_last_page = False
+            checkpoint = None
             if self.generator.recurrent_cache is not None:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
@@ -1583,9 +1585,13 @@ class Job:
                         and not torch.are_deterministic_algorithms_enabled()):
                     last_page_b -= PAGE_SIZE
                 if prefill_start < last_page_b <= prefill_end:
-                    prefill_end = last_page_b
-                    recurrent_last_page = True
-                    prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
+                    if _nova_inline_checkpoint and last_page_b < prefill_end:
+                        from .nova_checkpoint import inline_checkpoint
+                        checkpoint = inline_checkpoint(self, seq, prefill_start, prefill_end, last_page_b)
+                    if checkpoint is None:
+                        prefill_end = last_page_b
+                        recurrent_last_page = True
+                        prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
 
             # Exact multimodal chunking (DeepSeek-V4 vision): an image span is prefilled as
             # exactly one chunk (non-causal within itself) and never re-fed, since the
@@ -1665,6 +1671,8 @@ class Job:
                     "mm_span_prefix": mm_span_prefix,
                 }
                 gen = self.generator
+                if checkpoint is not None:
+                    params["_nova_checkpoint"] = checkpoint
                 if gen.prev_ids:
                     params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)
                 dm = gen.draft_model
@@ -1740,6 +1748,8 @@ class Job:
 
                 if recurrent_last_page:
                     self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
+                elif checkpoint is not None:
+                    checkpoint.publish(self, seq)
 
 
         if progress:
