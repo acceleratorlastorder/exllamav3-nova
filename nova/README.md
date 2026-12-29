@@ -53,6 +53,9 @@ The switch is read once for each newly queued text request. It persists in the u
 
 ## Prefill on the RTX 3090
 
+The [single-pass prefill experiment](PREFILL.md) keeps the last full page reusable on NemoChonk.
+It compares the original router with a separate Tensor Core option on fresh 32K prompts.
+
 The [32K measurements](ROADMAP.md#fresh-32k-prefill) used the following settings before starting the inference process.
 
 ```bash
@@ -61,7 +64,7 @@ export EXL3_NOVA_PREFILL=1
 export EXL3_MOE_CPU_SLOTS=8
 ```
 
-Both overrides are optional. To return to the earlier Nova defaults, unset both variables before restarting. Keep the weight transfer ring at four slots. The separate CPU job queue holds 64 rows per slot by default. Eight slots allow up to 512 rows to be submitted before the host must collect the oldest result. This consumes extra pinned host memory.
+Both overrides are optional. To return to the earlier Nova defaults, unset both variables before restarting. The weight transfer ring used four slots for this comparison. The separate CPU job queue holds 64 rows per slot by default. Eight slots allow up to 512 rows to be submitted before the host must collect the oldest result. This consumes extra pinned host memory.
 
 With `EXL3_NOVA_PREFILL=1`, the following paths are available.
 
