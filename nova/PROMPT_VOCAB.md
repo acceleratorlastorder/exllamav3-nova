@@ -2,6 +2,8 @@
 
 29 December 2026 · NemoChonk Nano 95B A7B EXL3 2.12 bpw · [50 matched requests](PROMPT_PAIRS.md)
 
+The [follow-up trial](SHORT_VOCAB.md) extends refresh to short prompts on an active sparse head. The results below describe the original long-prompt implementation.
+
 Across 20 fresh requests with 32,768 input tokens, generation increased from **143.94 to 154.70 tokens/s** (+7.48%). End-to-end time fell from 140.36 to 139.06 seconds (−0.93%). The four first requests after warm-up accounted for all of the net time saved. Short code and prose requests lost 2.34% in aggregate. The feature remains opt-in.
 
 ## Why the first request changes

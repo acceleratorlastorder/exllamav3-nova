@@ -2,7 +2,7 @@
 
 `nova-dev` starts at `nova` commit `e6690986`. It carries selected changes from upstream development and open pull requests on top of Nova's ExLlamaV3 1.7.6 code. The performance experiments default to off. The correctness changes apply whenever their code runs.
 
-The [prompt vocabulary trial](PROMPT_VOCAB.md) covers the latest long-context generation change, raw paired measurements and sampler recovery checks.
+The [short-request trial](SHORT_VOCAB.md) compares three draft vocabulary settings and includes a local replay command. The [initial prompt vocabulary trial](PROMPT_VOCAB.md) covers the long-context change, earlier measurements and sampler recovery checks.
 
 ## Changes under evaluation
 
@@ -13,7 +13,7 @@ The [prompt vocabulary trial](PROMPT_VOCAB.md) covers the latest long-context ge
 | [#851](https://github.com/turboderp-org/exllamav3/pull/851) · `5a1404b7` | Sum Split-K partials in slice order in the upstream kernel and in Nova's separate SM86 short projections. | Active after native rebuild |
 | [#856](https://github.com/turboderp-org/exllamav3/pull/856) · `b625db04` | Send a prompt match to the target verifier before calling the MTP head. Repair the skipped cache position and accepted prefix in one pass. | `EXL3_NOVA_PREDRAFT=1` to enable |
 | [#551](https://github.com/turboderp-org/exllamav3/pull/551) · `0865d9ea` | Group GDN checkpoint transfers, cap pinned host storage per process and wait for each contributing stream before publishing a checkpoint. | `EXL3_NOVA_STASH_MB=512` for a 512 MiB budget |
-| [Nova prompt vocabulary](PROMPT_VOCAB.md) · `0e93db2d` | Refresh the sparse MTP vocabulary before the first proposal when the new text prompt provides enough observations. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
+| [Nova prompt vocabulary](SHORT_VOCAB.md) | Refresh before the first MTP proposal when the head is ready or the prompt supplies enough observations on its own. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
 | [#746](https://github.com/turboderp-org/exllamav3/pull/746) · `30f481c5` | Report sampler and filter failures to the affected job and allow other jobs to continue. | Active |
 
 The prompt path requires single-sequence NemoChonk with Nova sparse MTP, a four-token draft and a 15-token hybrid window. It proposes only spans fully contained in the prompt. A four-token match is sufficient to resume near a recent verified copy following an edit. Every proposal still goes through target verification. Adaptive draft depth, images, constraints, forced output and stateful samplers disable this shortcut.
