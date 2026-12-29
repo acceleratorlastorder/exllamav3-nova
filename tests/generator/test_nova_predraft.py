@@ -34,6 +34,7 @@ def ready(g):
     job.sampler, job.sam = NS(is_stateful = False), object()
     job.mtp_last_hidden = torch.ones(1, 1, 4)
     job.embeddings, job.filters, job.banned_strings = [], [], []
+    job.forced_ids = None
     job.suffix_match = lambda _: (25, 40)
     return job
 
@@ -61,6 +62,7 @@ def test_copy_skips_only_the_draft(monkeypatch):
 @pytest.mark.parametrize("override", [
     dict(mtp_last_hidden = None), dict(embeddings = [1]), dict(filters = [1]),
     dict(banned_strings = ["x"]), dict(sampler = NS(is_stateful = True)),
+    dict(forced_ids = torch.tensor([1, 2])), dict(sampler = NS()),
     dict(sam = None), dict(new_tokens = 14), dict(max_new_tokens = 50),
     dict(suffix_match = lambda _: (100, 130)), dict(suffix_match = lambda _: (-1, 14)),
     dict(suffix_match = lambda _: (90, 104)),

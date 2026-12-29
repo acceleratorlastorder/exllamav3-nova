@@ -979,3 +979,10 @@ def test_sampler_is_stateful():
     assert ComboSampler().is_stateful is False
     assert DefaultSampler().is_stateful is False
     assert ArgmaxSampler().is_stateful is False
+
+
+@pytest.mark.nogpu
+def test_legacy_step_uses_serial_readback():
+    step = SS_Argmax()
+    step.is_stateful = None
+    assert CustomSampler([step]).is_stateful is True

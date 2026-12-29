@@ -76,8 +76,9 @@ def _serial_job(**overrides):
     dict(checkpoint = object()),
     dict(sampler = SimpleNamespace(reqs_past_ids = True, is_stateful = False)),
     dict(sampler = SimpleNamespace(reqs_past_ids = False, is_stateful = True)),
+    dict(sampler = SimpleNamespace(reqs_past_ids = False)),
     dict(min_new_tokens = 10),
-], ids = ["banned_strings", "past_ids", "stateful", "min_new_tokens"])
+], ids = ["banned_strings", "past_ids", "stateful", "legacy", "min_new_tokens"])
 def test_serial_readback_still_syncs_the_verify_pass(monkeypatch, overrides):
     g = _speculative_generator(monkeypatch, _serial_job(**overrides))
     with pytest.raises(_Reached):

@@ -1168,7 +1168,8 @@ class CustomSampler(Sampler):
                 continue
             self.reqs_past_ids = self.reqs_past_ids or step.reqs_past_ids()
             self.reqs_torch_seed = self.reqs_torch_seed or step.reqs_torch_seed()
-            self.is_stateful = self.is_stateful or step.is_stateful()
+            stateful = getattr(step, "is_stateful", None)
+            self.is_stateful = self.is_stateful or stateful is None or stateful()
             simplified.append(step)
 
         head = []

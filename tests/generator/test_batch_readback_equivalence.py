@@ -196,22 +196,28 @@ class TriggeredAllowSetFilter(AllowSetFilter):
 
 def run_job_with_event(gen, tok, input_ids, after_tokens, event, no_batch_readback):
     """Run a greedy job, calling event(job) once after_tokens tokens have streamed; returns the sequence
-    ids and the draft tokens verified"""
+    ids, the draft tokens verified and the actual output offset at installation."""
     old = gen_mod._NO_BATCH_READBACK
     gen_mod._NO_BATCH_READBACK = no_batch_readback
     try:
-        job = Job(input_ids = input_ids, max_new_tokens = NEW_TOKENS, sampler = ArgmaxSampler())
+        # Compare cold to cold. Reusing the first run's pages on only the
+        # second run can change the prefill shape and near-tie logits.
+        job = Job(input_ids = input_ids, max_new_tokens = NEW_TOKENS, sampler = ArgmaxSampler(),
+                  cache_salt = f"readback-event-{after_tokens}-{no_batch_readback}")
         gen.enqueue(job)
-        streamed, fired = 0, False
+        streamed, offset = 0, None
         while gen.num_remaining_jobs():
             for r in gen.iterate():
                 if r["stage"] == "streaming" and r.get("token_ids") is not None:
                     streamed += r["token_ids"].numel()
-            if not fired and streamed >= after_tokens:
+            if offset is None and streamed >= after_tokens:
+                # Several tokens can be accepted in a single iterate().
+                offset = job.new_tokens
                 event(job)
-                fired = True
+        assert offset is not None and after_tokens <= offset < NEW_TOKENS
+        assert job.cached_pages == 0 and job.cached_tokens == 0
         return (job.sequences[0].sequence_ids.torch()[0].tolist(),
-                job.accepted_draft_tokens + job.rejected_draft_tokens)
+                job.accepted_draft_tokens + job.rejected_draft_tokens, offset)
     finally:
         gen_mod._NO_BATCH_READBACK = old
 
@@ -223,10 +229,11 @@ def test_triggered_filter_mid_window(gen, tok, ids, ids1):
     allowed = [ids1[2], ids1[3]]
     install = lambda job: job.set_filters([TriggeredAllowSetFilter(tok, allowed, trigger)])
     n = ids.shape[-1]
-    seq_a, drafts_a = run_job_with_event(gen, tok, ids, 12, install, no_batch_readback = False)
-    seq_b, drafts_b = run_job_with_event(gen, tok, ids, 12, install, no_batch_readback = True)
+    seq_a, drafts_a, at_a = run_job_with_event(gen, tok, ids, 12, install, no_batch_readback = False)
+    seq_b, drafts_b, at_b = run_job_with_event(gen, tok, ids, 12, install, no_batch_readback = True)
+    assert at_a == at_b
     assert drafts_a > 0 and drafts_b > 0, "no draft tokens were verified"
-    gen_a = seq_a[n + 12:]
+    gen_a = seq_a[n + at_a:]
     assert trigger in gen_a, "the trigger was never emitted after the filter was installed"
     constrained = gen_a[gen_a.index(trigger) + 1:]
     assert constrained and all(t in allowed for t in constrained), "a token escaped the filter"
@@ -238,8 +245,9 @@ def test_forced_output_mid_window(gen, tok, ids):
     forced = " ZEBRA QUARTZ VIOLIN"
     inject = lambda job: job.constrain_output_now(forced)
     n = ids.shape[-1]
-    seq_a, drafts_a = run_job_with_event(gen, tok, ids, 6, inject, no_batch_readback = False)
-    seq_b, drafts_b = run_job_with_event(gen, tok, ids, 6, inject, no_batch_readback = True)
+    seq_a, drafts_a, at_a = run_job_with_event(gen, tok, ids, 6, inject, no_batch_readback = False)
+    seq_b, drafts_b, at_b = run_job_with_event(gen, tok, ids, 6, inject, no_batch_readback = True)
+    assert at_a == at_b
     assert drafts_a > 0 and drafts_b > 0, "no draft tokens were verified"
     assert forced in tok.decode(torch.tensor(seq_a[n:])), "forced output lost on the batched path"
     assert seq_a == seq_b, f"readback paths diverged: batched={seq_a} serial={seq_b}"

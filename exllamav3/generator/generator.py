@@ -2339,7 +2339,8 @@ class Generator:
                     and job.new_tokens >= job.min_new_tokens
                     and not any(f.is_active or f.trigger_token is not None for f in job.filters)
                     and not job.sampler.reqs_past_ids
-                    and not job.sampler.is_stateful
+                    # Third-party samplers written before this flag use the serial path.
+                    and not getattr(job.sampler, "is_stateful", True)
                 )
                 if not batchable:
                     continue
