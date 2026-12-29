@@ -153,12 +153,15 @@ void short_splitk_kernel(EXL3_GEMM_ARGS)
         if (!last) return;
         for (int i = tid; i < length; i += tile)
         {
-            float4 acc = local[i];
+            // Match the ordinary Split-K reduction even when a different
+            // block arrives last. Only the source of its own slice differs.
+            const float4 own = local[i];
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             #pragma unroll
             for (int s = 0; s < splits; ++s)
             {
-                if (s == slice) continue;
-                float4 v = __ldcg(partials + s * length + i);
+                float4 v = own;
+                if (s != slice) v = __ldcg(partials + s * length + i);
                 acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
             }
             local[i] = acc;

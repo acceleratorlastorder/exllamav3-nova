@@ -1,5 +1,5 @@
-// Compare both split-K implementations at the same partition, including
-// all possible last-block choices in the FP32 reduction.
+// Require identical partials and final results for both implementations
+// at the same partition, including captured graph replays.
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cassert>
@@ -37,17 +37,14 @@ __global__ void fill(half* a, int count, int seed)
     }
 }
 
-// The last CTA starts with its own slice, then adds all others in index
-// order. A valid tile has one last slice matching every row and column.
+// Reconstruct the reference independently from the published slices.
 template<typename T>
-__global__ void allowed(const float* slots, int m, int n, int tile, const half* scales,
+__global__ void ordered(const float* slots, int m, int n, int tile, int slices, const half* scales,
                         const T* actual, int* valid)
 {
     __shared__ float input[128];
     __shared__ T output[128];
     int x = blockIdx.x * tile;
-    int last = blockIdx.z;
-    int slices = gridDim.z;
     const float* base = slots + blockIdx.x * slices * m * tile;
     for (int r = 0; r < m; ++r)
     {
@@ -56,9 +53,9 @@ __global__ void allowed(const float* slots, int m, int n, int tile, const half* 
             for (int j = threadIdx.x; j < 128; j += 32)
             {
                 int i = r * tile + offset + j;
-                float v = base[last * m * tile + i];
+                float v = 0.0f;
                 for (int s = 0; s < slices; ++s)
-                    if (s != last) v += base[s * m * tile + i];
+                    v += base[s * m * tile + i];
                 input[j] = v;
             }
             __syncwarp();
@@ -75,10 +72,10 @@ __global__ void allowed(const float* slots, int m, int n, int tile, const half* 
             __syncwarp();
         }
     }
-    if (threadIdx.x == 0) atomicOr(valid + blockIdx.x, 1 << last);
+    if (threadIdx.x == 0) valid[blockIdx.x] = 1;
 }
 
-int comparisons = 0, different = 0;
+int comparisons = 0;
 bool small = false, benchmark = false;
 
 // Capture a rotating set of weight buffers so a small projection does
@@ -216,19 +213,17 @@ void test(cudaStream_t stream)
             assert(read(locks.ptr, length) == read(ref_locks.ptr, length));
             assert(read(locks.ptr, blocks) == std::vector<int>(blocks, 0));
             auto a = read(ref.ptr, m*n), b_out = read(out.ptr, m*n);
-            bool identical = std::memcmp(a.data(), b_out.data(), m*n*sizeof(T)) == 0;
-            if (slices == 1) assert(identical);
-            else for (int side = 0; side < 2; ++side)
+            assert(std::memcmp(a.data(), b_out.data(), m*n*sizeof(T)) == 0);
+            if (slices > 1)
             {
-                T* ptr = side ? out.ptr : ref.ptr;
                 check(cudaMemsetAsync(valid.ptr, 0, blocks * 4, stream));
-                allowed<<<dim3(blocks, 1, slices), 32, 0, stream>>>(
-                    reinterpret_cast<float*>(locks.ptr + EXL3_SLOT_OFFSET), m, n, tile, post.ptr, ptr, valid.ptr);
+                ordered<<<blocks, 32, 0, stream>>>(
+                    reinterpret_cast<float*>(locks.ptr + EXL3_SLOT_OFFSET), m, n, tile, slices,
+                    post.ptr, out.ptr, valid.ptr);
                 check(cudaStreamSynchronize(stream));
-                for (int mask : read(valid.ptr, blocks)) assert(mask != 0);
+                for (int ok : read(valid.ptr, blocks)) assert(ok == 1);
             }
             ++comparisons;
-            different += !identical;
         }
         if (benchmark) measure(stream, product, b.ptr, bytes, bits, k, n, fp32, slices, tile, m);
         check(cudaGraphExecDestroy(exec));
@@ -271,5 +266,5 @@ int main(int argc, char** argv)
     test<6, 4096, 3072, 12, true, 256>(stream);
     test<6, 4096, 3072, 13, true, 256>(stream);
     check(cudaStreamDestroy(stream));
-    std::fprintf(benchmark ? stderr : stdout, "%d Split-K comparisons passed, %d differed within legal reduction orders\n", comparisons, different);
+    std::fprintf(benchmark ? stderr : stdout, "%d bitwise Split-K comparisons passed\n", comparisons);
 }
