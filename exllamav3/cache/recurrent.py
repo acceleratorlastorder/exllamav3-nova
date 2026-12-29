@@ -2,7 +2,10 @@ from collections import OrderedDict
 from ..constants import PAGE_SIZE
 import torch
 from ..util.memory import malloc_trim
+import os
 import threading
+import warnings
+import weakref
 
 
 def is_content_hash(h: bytes) -> bool:
@@ -29,14 +32,43 @@ class HostPool:
     checkpoint occupancy and the allocator sees no churn at all.
     """
 
-    def __init__(self):
+    def __init__(self, pinned_mb = 0):
         self.free = {}
         self.allocated = 0
         self.reused = 0
         # The workers of a pipelined prefill take buffers for their devices' layers
         self.lock = threading.Lock()
+        # Adapted from exllamav3 PR #551. Count storage still held by live
+        # checkpoints even when release() has dropped the idle buffers.
+        self.slab_bytes = min(64, max(0, pinned_mb)) * 1024**2
+        self.max_slabs = pinned_mb * 1024**2 // self.slab_bytes if self.slab_bytes else 0
+        self.slabs = weakref.WeakSet()
+        self.slab = None
+        self.offset = 0
 
-    def take(self, shape, dtype):
+    def _take_pinned(self, shape, dtype):
+        # Called under the pool lock. A slab is never rewound while any
+        # checkpoint can still point into it. Normal reuse is by exact shape.
+        size = torch.Size(shape).numel() * dtype.itemsize
+        span = (size + 4095) // 4096 * 4096
+        if not 0 < span <= self.slab_bytes:
+            return None
+        if self.slab is None or self.offset + span > self.slab_bytes:
+            if len(self.slabs) >= self.max_slabs:
+                return None
+            try:
+                self.slab = torch.empty(self.slab_bytes, dtype = torch.uint8, device = "cpu", pin_memory = True)
+            except (RuntimeError, MemoryError) as exc:
+                self.slab_bytes = 0
+                warnings.warn(f"Disabling pinned recurrent checkpoints after allocation failure: {exc}")
+                return None
+            self.slabs.add(self.slab.untyped_storage())
+            self.offset = 0
+        start = self.offset
+        self.offset += span
+        return self.slab[start:start + size].view(dtype).view(shape)
+
+    def take(self, shape, dtype, *, pin = False):
         key = (tuple(shape), dtype)
         with self.lock:
             lst = self.free.get(key)
@@ -44,6 +76,10 @@ class HostPool:
                 self.reused += 1
                 return lst.pop()
             self.allocated += 1
+            if pin and self.slab_bytes:
+                buf = self._take_pinned(shape, dtype)
+                if buf is not None:
+                    return buf
         # Zero-filled, not empty: a device-to-host copy into host pages nothing has touched yet runs through the
         # driver's pageable path one fault at a time, which on unified-memory parts (GB10) stalls a job's first
         # checkpoint; touching the pages on the CPU first costs next to nothing
@@ -68,19 +104,25 @@ class HostPool:
         just returned would otherwise hold their RAM for the whole idle period)"""
         with self.lock:
             self.free.clear()
+            self.slab = None
 
 
-host_pool = HostPool()
+host_pool = HostPool(int(os.environ.get("EXL3_NOVA_STASH_MB", "0")))
 
 
 def mp_host_pool_release(local_context: dict):
     host_pool.release()
 
 
-def host_copy(src: torch.Tensor) -> torch.Tensor:
-    """Copy a device tensor (any strides) into a pooled host buffer; the stash-side replacement for .cpu()"""
-    dst = host_pool.take(src.shape, src.dtype)
-    dst.copy_(src)
+def host_copy(src: torch.Tensor, streams = None) -> torch.Tensor:
+    """Return a ready host tensor, or enqueue a copy in a caller-owned checkpoint group."""
+    grouped = streams is not None and src.is_cuda
+    dst = host_pool.take(src.shape, src.dtype, pin = grouped)
+    if grouped and dst.is_pinned():
+        streams.add(torch.cuda.current_stream(src.device))
+        dst.copy_(src, non_blocking = True)
+    else:
+        dst.copy_(src)
     return dst
 
 def note_freed(nbytes: int):

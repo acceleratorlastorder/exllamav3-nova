@@ -47,7 +47,7 @@ from ..cache.recurrent import (
 )
 from ..util import profile_opt
 from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN, decode_slot_ok as _bc_slot_ok
-from ..cache.recurrent import host_copy
+from ..cache.recurrent import host_copy, host_pool
 
 
 def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
@@ -233,11 +233,19 @@ class GDNState:
 
 
     def stash_layers(self, layers: dict):
-        return {
-            k: l.stash(self.slot, self.position, self.parity) if isinstance(l, GDNLayerState)
-            else l.stash(self.slot, self.position)
-            for k, l in layers.items()
-        }
+        # Each pipeline worker owns its own stream set. Publish a completed
+        # checkpoint to CPU/disk readers, even if multiple devices contributed.
+        streams = set() if host_pool.slab_bytes else None
+        try:
+            return {
+                k: l.stash(self.slot, self.position, self.parity, streams) if isinstance(l, GDNLayerState)
+                else l.stash(self.slot, self.position)
+                for k, l in layers.items()
+            }
+        finally:
+            if streams:
+                for stream in streams:
+                    stream.synchronize()
 
 
     def stash(self):
@@ -465,12 +473,12 @@ class GDNLayerState:
         return self._rewind_layer
 
 
-    def stash(self, slot, position: int = 0, parity: int = 0):
+    def stash(self, slot, position: int = 0, parity: int = 0, streams = None):
         cdim = self.module.conv_kernel_size
         row = 2 * slot + parity
         return (
-            host_copy(self.recurrent_state[row : row + 1]),
-            host_copy(self.conv_state[slot, :, :cdim])
+            host_copy(self.recurrent_state[row : row + 1], streams),
+            host_copy(self.conv_state[slot, :, :cdim], streams)
         )
 
 
