@@ -31,13 +31,18 @@ def sized(tokenizer, template, count, seed):
         f"def get_value_{i}(db, key):\n    return db.get(key, {i})  # entry {i} from table {i%31}\n\n"
         for i in range(count // 10 + 35)
     )
+    return fit_prompt(tokenizer, template, count, start, fill, end)
+
+
+def fit_prompt(tokenizer, template, count, start, fill, end, attempts=6):
+    """Adjust the filler, keeping the instructions and rendered token count fixed."""
     ids = tokenizer.encode(fill, add_special_tokens=False).ids
 
     def size(text):
         return len(tokenizer.encode(template.replace("TEMPLATE_PLACEHOLDER", text)).ids)
 
     cut = count - size(start + end)
-    for _ in range(6):
+    for _ in range(attempts):
         if not 0 < cut <= len(ids):
             break
         text = start + tokenizer.decode(ids[:cut], skip_special_tokens=False) + end
@@ -53,7 +58,7 @@ def sized(tokenizer, template, count, seed):
     raise ValueError(f"Could not build an exact {count}-token prompt with this template")
 
 
-def measure(client, url, payload, count, fresh, engine_rate=False):
+def stream_usage(client, url, payload, count, fresh, on_text=None):
     t0 = perf_counter()
     first = usage = None
     with client.post(url + "/chat/completions", stream=True, json=payload,
@@ -67,11 +72,17 @@ def measure(client, url, payload, count, fresh, engine_rate=False):
             if data == b"[DONE]":
                 break
             event = json.loads(data)
+            if event.get("error"):
+                raise RuntimeError("Server error in chat stream")
             usage = event.get("usage") or usage
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
-                if first is None and any(delta.get(k) for k in ("content", "reasoning_content", "reasoning")):
-                    first = (perf_counter() - t0) * 1000
+                for key in ("content", "reasoning_content", "reasoning"):
+                    if delta.get(key):
+                        if first is None:
+                            first = (perf_counter() - t0) * 1000
+                        if on_text is not None:
+                            on_text(delta[key])
         else:
             raise RuntimeError("Incomplete stream")
     if first is None or not usage or usage["prompt_tokens"] != count:
@@ -79,6 +90,11 @@ def measure(client, url, payload, count, fresh, engine_rate=False):
     reuse = usage["prompt_tokens_details"]["cached_tokens"]
     if not 0 <= reuse < count or (fresh and reuse):
         raise RuntimeError("Unexpected cache reuse. Check support for cache_salt.")
+    return reuse, first, usage
+
+
+def measure(client, url, payload, count, fresh, engine_rate=False):
+    reuse, first, usage = stream_usage(client, url, payload, count, fresh)
     if engine_rate:
         rate = usage.get("prompt_tokens_per_sec")
         if not fresh or type(rate) not in (float, int) or not isfinite(rate) or rate <= 0:
