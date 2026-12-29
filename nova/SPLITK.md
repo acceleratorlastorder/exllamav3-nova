@@ -1,6 +1,6 @@
 # Short split-K projections on the RTX 3090
 
-This report records the original Nova implementation. The [experimental branch](DEVELOPMENT.md) subsequently changed the summation order in both kernels and tightened the CUDA checks. The timings and variation below describe the earlier build.
+This report records the original Nova implementation. The [ordered reduction update](DEVELOPMENT.md) subsequently changed the summation order in both kernels and tightened the CUDA checks. The timings and variation below describe the earlier build.
 
 The [optional CUDA kernel](README.md#optional-short-split-k-kernels-on-sm86) targets generation on NemoChonk Nano 95B A7B EXL3 2.12 bpw. Across 6,619 verification rounds with the same drafts and outputs, target verification and sampling took **79.822 → 78.604 seconds** (-1.53%). The two launch orders gave -1.15% and -1.91%.
 

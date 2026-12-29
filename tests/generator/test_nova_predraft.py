@@ -62,6 +62,7 @@ def test_copy_skips_only_the_draft(monkeypatch):
 @pytest.mark.parametrize("override", [
     dict(mtp_last_hidden = None), dict(embeddings = [1]), dict(filters = [1]),
     dict(banned_strings = ["x"]), dict(sampler = NS(is_stateful = True)),
+    dict(sampler = NS(is_stateful = None)),
     dict(forced_ids = torch.tensor([1, 2])), dict(sampler = NS()),
     dict(sam = None), dict(new_tokens = 14), dict(max_new_tokens = 50),
     dict(suffix_match = lambda _: (100, 130)), dict(suffix_match = lambda _: (-1, 14)),

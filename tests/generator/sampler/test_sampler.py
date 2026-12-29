@@ -986,3 +986,21 @@ def test_legacy_step_uses_serial_readback():
     step = SS_Argmax()
     step.is_stateful = None
     assert CustomSampler([step]).is_stateful is True
+
+
+@pytest.mark.nogpu
+def test_custom_step_requires_explicit_stateless_declaration():
+    class ThirdPartyStep(SS_Argmax):
+        pass
+
+    class WithPreparation(SS_Argmax):
+        is_stateful = False
+
+        def prep(self, in_state):
+            return [ThirdPartyStep]
+
+    step = ThirdPartyStep()
+    assert CustomSampler([step]).is_stateful is True
+    step.is_stateful = lambda: False
+    assert CustomSampler([step]).is_stateful is False
+    assert CustomSampler([WithPreparation()]).is_stateful is True

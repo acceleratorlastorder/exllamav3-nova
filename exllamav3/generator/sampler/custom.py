@@ -79,7 +79,9 @@ class SS_Base:
     def reqs_torch_seed(self):
         return False
     def is_stateful(self):
-        return False
+        # A third-party subclass can override run() and retain state even
+        # when its parent is a built-in stateless step.
+        return type(self) not in _STATELESS_STEPS
 
 
 class SS_NoOp(SS_Base):
@@ -1142,12 +1144,25 @@ class SS_AdaptiveP(SS_Base):
         return True
 
 
+_STATELESS_STEPS = frozenset((
+    SS_NoOp, SS_Argmax, SS_Sample, SS_Sample_mn, SS_Fused, SS_Temperature,
+    SS_Normalize, SS_Sort, SS_TopK, SS_TopP, SS_MinP, SS_BanTokens,
+    SS_LogitBias, SS_XTC, SS_RepP, SS_PresFreqP, SS_DRY,
+))
+
+
+def _step_is_stateful(step):
+    flag = getattr(step, "is_stateful", None)
+    return (flag() if callable(flag) else flag) is not False
+
+
 class CustomSampler(Sampler):
     def __init__(
         self,
         steps: list[SS_Base]
     ):
         super().__init__()
+        self.is_stateful = type(self).forward is not CustomSampler.forward
 
         # Simplify the stack (identity steps become no-ops), then collapse an eligible tail
         # into the fused kernel step. Leading penalty and ban steps are kept as-is; they feed
@@ -1168,8 +1183,7 @@ class CustomSampler(Sampler):
                 continue
             self.reqs_past_ids = self.reqs_past_ids or step.reqs_past_ids()
             self.reqs_torch_seed = self.reqs_torch_seed or step.reqs_torch_seed()
-            stateful = getattr(step, "is_stateful", None)
-            self.is_stateful = self.is_stateful or stateful is None or stateful()
+            self.is_stateful = self.is_stateful or _step_is_stateful(step)
             simplified.append(step)
 
         head = []
@@ -1193,7 +1207,9 @@ class CustomSampler(Sampler):
                 prep_steps = step.prep(state)
                 if prep_steps:
                     for prep_step in prep_steps:
-                        self.steps.append(prep_step())
+                        prep = prep_step()
+                        self.is_stateful = self.is_stateful or _step_is_stateful(prep)
+                        self.steps.append(prep)
                 self.steps.append(step)
 
         self.is_greedy = (

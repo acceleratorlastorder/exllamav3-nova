@@ -1,12 +1,12 @@
-# Nova development branch
+# Nova changes and results
 
-`nova-dev` starts at `nova` commit `e6690986`. It carries selected changes from upstream development and open pull requests on top of Nova's ExLlamaV3 1.7.6 code. The performance experiments default to off. The correctness changes apply whenever their code runs.
+This work started at `nova` commit `e6690986` and incorporates selected changes from upstream development and open pull requests on top of ExLlamaV3 1.7.6. The new performance switches default to off. The correctness changes apply whenever their code runs.
 
 The [short-request trial](SHORT_VOCAB.md) compares three draft vocabulary settings and includes a local replay command. The [initial prompt vocabulary trial](PROMPT_VOCAB.md) covers the long-context change, earlier measurements and sampler recovery checks.
 
 The [DSA indexer trial](DSA.md) measures shared key reads during verification and an optional INT8 index. The two settings work independently. Both keep the main KV cache at Q4/Q4.
 
-## Changes under evaluation
+## Changes since e6690986
 
 | ExLlamaV3 source | Nova integration | Default |
 | --- | --- | --- |
@@ -23,6 +23,12 @@ The [DSA indexer trial](DSA.md) measures shared key reads during verification an
 
 The prompt path requires single-sequence NemoChonk with Nova sparse MTP, a four-token draft and a 15-token hybrid window. It proposes only spans fully contained in the prompt. A four-token match is sufficient to resume near a recent verified copy following an edit. Every proposal still goes through target verification. Adaptive draft depth, images, constraints, forced output and stateful samplers disable this shortcut.
 
+## Third-party samplers
+
+Speculative verification can sample an entire draft window before learning which tokens the target accepts. A sampler that updates its own history must only run for positions the generator consumes. Unknown samplers and steps therefore use serial sampling. This also applies to a custom stack that overrides `forward` and to preparation steps that the stack inserts automatically.
+
+For a direct subclass of `Sampler` that is safe to call on rejected positions, set `is_stateful = False` explicitly. For a custom sampling step, implement `is_stateful(self)` and return `False` if the step is stateless. `CustomSampler` computes the instance flag during construction. If you override its `forward`, keep the serial default unless you can guarantee that the override and every step are safe to batch. Built-in stateless steps retain batching. Adaptive-P keeps serial sampling. Serial sampling still permits speculative verification.
+
 ## Build and reproduce
 
 Use a separate checkout and an empty build directory. Follow the [native extension build](README.md#optional-avx2-expert-kernel-on-linux) and [companion library build](README.md#build-and-test). Recompile every translation unit that includes the changed CUDA headers. The upstream wheel and a rebuild of just the dispatcher both leave old reductions in the compiled kernels.
@@ -38,7 +44,7 @@ export EXL3_NOVA_STASH_MB=512
 export EXL3_NOVA_PROMPT_VOCAB=1
 ```
 
-Unset the corresponding variable and restart the test worker to disable an experiment. Returning to stable Nova also requires its matching native extension.
+Unset the corresponding variable and restart the test worker to disable an experiment. Returning to an earlier Nova revision also requires its matching native extension.
 
 For the copy benchmark, use a warmed private TabbyAPI instance with a loopback base URL ending in `/v1`, the NemoChonk chat template and no authentication. Set `TABBY_URL` and `MODEL` for the instance. Run each order on both builds, reversing which build goes first for the second round.
 
