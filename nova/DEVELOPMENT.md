@@ -18,6 +18,7 @@ The [DSA indexer trial](DSA.md) measures shared key reads during verification an
 | [Nova prompt vocabulary](SHORT_VOCAB.md) | Refresh before the first MTP proposal when the head is ready or the prompt supplies enough observations on its own. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
 | [Nova DSA verification](DSA.md) | Reuse each key tile across two to five queries in a single-sequence verification step. | `EXL3_NOVA_DSA_VERIFY=1` to enable |
 | [Nova DSA storage](DSA.md) | Pack each 128-value normalized index key with eight group scales. This can change the selected positions. | `EXL3_NOVA_DSA_INT8=1` to enable |
+| [Nova CPU activation packing](ACTIVATIONS.md) | Prepare two-bit expert inputs in dot product order on the AVX2 split-K tier. | Requires `EXL3_NOVA_AVX2=1` and `EXL3_NOVA_PAIRS=1` |
 | [#746](https://github.com/turboderp-org/exllamav3/pull/746) · `30f481c5` | Report sampler and filter failures to the affected job and allow other jobs to continue. | Active |
 
 The prompt path requires single-sequence NemoChonk with Nova sparse MTP, a four-token draft and a 15-token hybrid window. It proposes only spans fully contained in the prompt. A four-token match is sufficient to resume near a recent verified copy following an edit. Every proposal still goes through target verification. Adaptive draft depth, images, constraints, forced output and stateful samplers disable this shortcut.

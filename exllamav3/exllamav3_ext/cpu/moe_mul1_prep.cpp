@@ -112,11 +112,22 @@ inline int32_t hsum_epi32_avx2(__m256i v)
 }
 
 // The activation layouts of one int8 row (see PreparedIn); splat_pair takes the 8 values as 4 pairs
+template<bool Direct>
 M1_TARGET_AVX2
 M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
 {
     if (splat_pair)
     {
+        if constexpr (Direct)
+        {
+            // Both lanes contain four signed i32 values. Gather their low
+            // halfwords in GEMV order, then join the two low qwords.
+            const auto order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                8, 9, 0, 1, 12, 13, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1));
+            const auto packed = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(v, order), 0xd8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(splat_pair), _mm256_castsi256_si128(packed));
+            return;  // The swizzled integer AVX2 tier only consumes splat_pair.
+        }
         // Per qword (x[2j], x[2j+1]): the odd dword's low 16 bits shifted down next to the even
         // one's, then the even dwords compacted into the low 128 bits
         const __m256i low16 = _mm256_and_si256(v, _mm256_set1_epi32(0xffff));
@@ -141,6 +152,7 @@ M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_du
 
 // A row as two int8 rows, k apart in splat / splat_dup: the value in steps of amax / WIDE_LEVELS,
 // split into a high part in steps of 128 and the remainder
+template<bool Direct>
 M1_TARGET_AVX2
 void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair,
     int k, float amax, float* q_out, int32_t* s_out)
@@ -159,9 +171,9 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
         const __m256i vl = _mm256_sub_epi32(v, _mm256_slli_epi32(vh, 7));
         vsum_h = _mm256_add_epi32(vsum_h, vh);
         vsum_l = _mm256_add_epi32(vsum_l, vl);
-        store_x8_avx2(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+        store_x8_avx2<Direct>(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
                       splat_pair ? splat_pair + i / 2 : nullptr);
-        store_x8_avx2(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
+        store_x8_avx2<Direct>(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
                       splat_pair ? splat_pair + k / 2 + i / 2 : nullptr);
     }
     q_out[0] = q * 128.0f;
@@ -171,6 +183,7 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
 }
 
 // Returns the number of activations that came out zero
+template<bool Direct>
 M1_TARGET_AVX2
 int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair,
     int k, float amax, float& q_out, int32_t& s_out)
@@ -189,7 +202,7 @@ int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int3
         v = _mm256_min_epi32(hi, _mm256_max_epi32(lo, v));
         vsum = _mm256_add_epi32(vsum, v);
         vzero = _mm256_sub_epi32(vzero, _mm256_cmpeq_epi32(v, _mm256_setzero_si256()));
-        store_x8_avx2(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+        store_x8_avx2<Direct>(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
                       splat_pair ? splat_pair + i / 2 : nullptr);
     }
     s_out = hsum_epi32_avx2(vsum);
@@ -252,9 +265,10 @@ void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* 
 
 // int8 quantization of token row r (transformed, in dst) into GEMV row `slot`, one scale per
 // GEMV row; two rows for a token that goes wide. Returns the next free slot.
-// swz_int: matrix uses swizzled integer layout (allows skipping unused splat buffers on AVX2/AVX-VNNI)
-int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int)
+int quantize_row(const float* dst, const MoeCpuMatrix& mat, PreparedIn& p, int r, int slot)
 {
+    const int k = mat.k;
+    const bool swz_int = mat.swz && !mat.hb;
     const TierDesc& td = active_tier_desc();
     const bool avx2_swz_int = swz_int && td.uses_avx2_swz_int;
     const bool use_vnni256 = avx2_swz_int && td.uses_vnni256_swz_int;
@@ -271,10 +285,13 @@ int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool s
     if (td.uses_avx2_prep)
     {
         const float amax = row_absmax_avx2(dst, k);
-        const int zeros = quantize_row_avx2(dst, splat, splat_dup, splat_pair, k, amax, q, s);
+        const bool direct = splat_pair && nova_direct_pairs(mat);
+        const auto quantize = direct ? quantize_row_avx2<true> : quantize_row_avx2<false>;
+        const int zeros = quantize(dst, splat, splat_dup, splat_pair, k, amax, q, s);
         if (g_wide_rows && amax > 0.0f && zeros * WIDE_ZERO_DIV > k)
         {
-            quantize_row_wide_avx2(dst, splat, splat_dup, splat_pair, k, amax, p.q + slot, p.sum_x8 + slot);
+            const auto wide = direct ? quantize_row_wide_avx2<true> : quantize_row_wide_avx2<false>;
+            wide(dst, splat, splat_dup, splat_pair, k, amax, p.q + slot, p.sum_x8 + slot);
             p.wide[r] = 1;
             return slot + 2;
         }
@@ -340,7 +357,7 @@ void prepare_rows
             }
         }
 
-        slot = quantize_row(dst, k, p, r, slot, mat.swz && !mat.hb);
+        slot = quantize_row(dst, mat, p, r, slot);
     }
     p.rows = slot;
 }

@@ -81,29 +81,45 @@ def probe():
     print(json.dumps(scores))
 
 
-def run_worker(flag, action):
+def run_worker(flag, action, *, pairs="0", wide="1"):
     run = subprocess.run(
         [sys.executable, __file__, action], text=True, capture_output=True,
-        env=dict(os.environ, EXL3_NOVA_AVX2=flag, EXL3_MOE_CPU_WIDE="1", EXL3_MOE_CPU_SWIZZLE="1")
+        env=dict(os.environ, EXL3_NOVA_AVX2=flag, EXL3_NOVA_PAIRS=pairs,
+                 EXL3_MOE_CPU_WIDE=wide, EXL3_MOE_CPU_SWIZZLE="1")
     )
     if run.returncode:
         raise RuntimeError(run.stderr or f"Worker exited with {run.returncode}")
     if run.stderr.count("Nova AVX2 2-bit expert kernel active") != int(flag):
         raise RuntimeError("Unexpected native dispatch. Check the extension on PYTHONPATH.")
+    if run.stderr.count("direct activation pairs") != int(flag == pairs == "1"):
+        raise RuntimeError("Unexpected activation layout. Check the extension on PYTHONPATH.")
     return json.loads(run.stdout.splitlines()[-1])
 
 
-def compare():
-    original, nova = [run_worker(flag, "--worker") for flag in ("0", "1")]
-    if original != nova:
-        raise AssertionError([k for k, v in original.items() if nova.get(k) != v])
-    print(f"{len(original)} bitwise CPU forward comparisons passed across AVX2 and AVX2 split-K.")
+def compare(check_pairs):
+    for wide in (("1", "0") if check_pairs else ("1",)):
+        original = run_worker("0", "--worker", wide=wide)
+        settings = [("1", "0")]
+        if check_pairs:
+            # The pairs flag alone must leave the stock CPU kernel untouched.
+            settings.extend([("0", "1"), ("1", "1")])
+        for flag, pairs in settings:
+            nova = run_worker(flag, "--worker", pairs=pairs, wide=wide)
+            if original != nova:
+                raise AssertionError([k for k, v in original.items() if nova.get(k) != v])
+            print(f"{len(original)} bitwise CPU forward comparisons passed across AVX2 and AVX2 split-K "
+                  f"(nova={flag}, pairs={pairs}, wide={wide}).")
 
 
-def benchmark():
+def benchmark(check_pairs):
     samples = {"0": [], "1": []}
     for flag in ("0", "1", "1", "0"):
-        samples[flag].extend(run_worker(flag, "--probe"))
+        if check_pairs:
+            trials = run_worker("1", "--probe", pairs=flag)
+        else:
+            trials = run_worker(flag, "--probe")
+        samples[flag].extend(trials)
+    print("Switch under test", "EXL3_NOVA_PAIRS" if check_pairs else "EXL3_NOVA_AVX2")
     for name in ("avx2", "avx2_sk"):
         off, on = [statistics.median(x[name] for x in trials) for trials in samples.values()]
         print(f"{name} median of 10 probes, 11 threads, off {off:.3f} GB/s, on {on:.3f} GB/s "
@@ -112,6 +128,7 @@ def benchmark():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pairs", action="store_true", help="check direct pairs and fallback with wide rows on and off")
     parser.add_argument("--benchmark", action="store_true", help="also run the 11-thread throughput probe")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
@@ -121,6 +138,6 @@ if __name__ == "__main__":
     elif args.probe:
         probe()
     else:
-        compare()
+        compare(args.pairs)
         if args.benchmark:
-            benchmark()
+            benchmark(args.pairs)

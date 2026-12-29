@@ -409,19 +409,9 @@ M1_ALWAYS_INLINE __m256i avx2_bytesum16(__m256i st, const Avx2PairConsts& C)
 
 #if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 // Nova: optional Zen 2 specialization for NemoChonk's two integer 2-bit projections.
-// Keep the tier, worker layout and original activation buffers intact.
-bool nova_avx2_enabled()
-{
-    static const bool enabled = [] {
-        const char* value = std::getenv("EXL3_NOVA_AVX2");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
-    return enabled;
-}
-
 // Two states 16 bits apart share one complete dword. In the tensor-core order
 // those are rows r and r+2, with r+2 in the low half. Both column halves use
-// the same activation pair. The input permutation is local to this GEMV.
+// the same activation pair.
 template <int Rows, int j = 0>
 M1_TARGET_AVX2
 M1_ALWAYS_INLINE void nova_plane(__m256i prev, __m256i cur, const int32_t* x, int kh,
@@ -461,7 +451,7 @@ M1_ALWAYS_INLINE void nova_plane(__m256i prev, __m256i cur, const int32_t* x, in
     }
 }
 
-template <int Rows>
+template <int Rows, bool Direct>
 M1_TARGET_AVX2
 M1_NOINLINE void nova_k2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1,
                          const KSlice* ks)
@@ -476,16 +466,20 @@ M1_NOINLINE void nova_k2(const MoeCpuMatrix& mat, const PreparedIn& in, float* t
 
     // Each group of four signed i16 activations becomes [2, 0, 3, 1].
     // At most 32 KiB, bounded by the dispatch below. Shuffle only our K slice.
-    alignas(32) int32_t pairs[Rows * (4096 / 2)];
-    const __m256i order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-        4, 5, 0, 1, 6, 7, 2, 3, 12, 13, 8, 9, 14, 15, 10, 11));
-    for (int i = 0; i < Rows; ++i)
-        for (int k = kt0; k < kt1; ++k)
-        {
-            const int off = i * kh + k * 8;
-            const __m256i src = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in.splat_pair + off));
-            _mm256_store_si256(reinterpret_cast<__m256i*>(pairs + off), _mm256_shuffle_epi8(src, order));
-        }
+    alignas(32) int32_t scratch[Direct ? 1 : Rows * (4096 / 2)];
+    const int32_t* pairs = Direct ? in.splat_pair : scratch;
+    if constexpr (!Direct)
+    {
+        const __m256i order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            4, 5, 0, 1, 6, 7, 2, 3, 12, 13, 8, 9, 14, 15, 10, 11));
+        for (int i = 0; i < Rows; ++i)
+            for (int k = kt0; k < kt1; ++k)
+            {
+                const int off = i * kh + k * 8;
+                const __m256i src = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in.splat_pair + off));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(scratch + off), _mm256_shuffle_epi8(src, order));
+            }
+    }
 
     // One 16-column tile at a time within the original interleaved band.
     for (int tn = tn0; tn < tn1; ++tn)
@@ -711,17 +705,22 @@ void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, 
     if (mat.swz && in.splat_pair)
     {
 #if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (mat.bits == 2 && ((mat.k == 768 && mat.n == 4096) || (mat.k == 4096 && mat.n == 768))
-            && nova_avx2_enabled())
+        if (nova_avx2_matrix(mat))
         {
             static const int logged = std::fprintf(stderr, " -- Nova AVX2 2-bit expert kernel active\n");
             (void)logged;
+            const bool direct = nova_direct_pairs(mat);
+            if (direct)
+            {
+                static const int announced = std::fprintf(stderr, " -- Nova AVX2 active | direct activation pairs\n");
+                (void) announced;
+            }
             switch (m)
             {
-                case 1: nova_k2<1>(mat, in, tout, tn0, tn1, ks); return;
-                case 2: nova_k2<2>(mat, in, tout, tn0, tn1, ks); return;
-                case 3: nova_k2<3>(mat, in, tout, tn0, tn1, ks); return;
-                case 4: nova_k2<4>(mat, in, tout, tn0, tn1, ks); return;
+                case 1: return (direct ? nova_k2<1, true> : nova_k2<1, false>)(mat, in, tout, tn0, tn1, ks);
+                case 2: return (direct ? nova_k2<2, true> : nova_k2<2, false>)(mat, in, tout, tn0, tn1, ks);
+                case 3: return (direct ? nova_k2<3, true> : nova_k2<3, false>)(mat, in, tout, tn0, tn1, ks);
+                case 4: return (direct ? nova_k2<4, true> : nova_k2<4, false>)(mat, in, tout, tn0, tn1, ks);
             }
         }
 #endif

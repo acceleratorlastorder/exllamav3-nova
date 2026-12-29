@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 
@@ -299,6 +300,31 @@ extern Isa g_isa;
 extern const bool g_wide_rows;
 extern const bool g_fractional_swizzle;
 
+// Preparation and the paired GEMV must agree on the activation layout, even
+// when switching tiers at startup. No weight or cache layout changes.
+inline bool nova_avx2_matrix(const MoeCpuMatrix& mat)
+{
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool enabled = [] {
+        const char* v = std::getenv("EXL3_NOVA_AVX2");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && mat.swz && !mat.hb && mat.bits == 2 &&
+        ((mat.k == 768 && mat.n == 4096) || (mat.k == 4096 && mat.n == 768));
+#else
+    return false;
+#endif
+}
+
+inline bool nova_direct_pairs(const MoeCpuMatrix& mat)
+{
+    static const bool enabled = [] {
+        const char* v = std::getenv("EXL3_NOVA_PAIRS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && g_isa == Isa::Avx2Sk && nova_avx2_matrix(mat);
+}
+
 const TierDesc& tier_desc(Isa isa);
 const TierDesc& active_tier_desc();
 const CpuFeatures& hw_features();
@@ -329,7 +355,7 @@ struct PreparedIn
     uint8_t wide[MAX_M];
     // m x k/2, the paired kernels' layout (avx2_swz2_pair, bw_pair_tiles): x[2j] as i16 in the
     // low and x[2j+1] in the high 16 bits. Filled on the AVX2 and BW tiers when the caller
-    // provides it
+    // provides it. nova_direct_pairs instead stores [2, 0, 3, 1] per quartet.
     int32_t* splat_pair = nullptr;
 };
 
@@ -351,7 +377,7 @@ struct KSlice
 void hadamard_128_scalar(float* v);
 M1_TARGET_AVX2 void hadamard_128_avx2(float* v);
 M1_TARGET_AVX2 M1_NOINLINE void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
-int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int = false);
+int quantize_row(const float* dst, const MoeCpuMatrix& mat, PreparedIn& p, int r, int slot);
 void prepare_rows(const MoeCpuMatrix& mat, const at::Half* src_f16, const float* src_f32, int src_stride,
                   const int* token_idx, int m, PreparedIn& p);
 void transform_out(const MoeCpuMatrix& mat, float* tout, int m);

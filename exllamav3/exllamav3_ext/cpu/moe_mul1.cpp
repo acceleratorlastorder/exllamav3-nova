@@ -854,7 +854,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 s.pd.tin = c.prep_d[j].tin;
                 int slot = 0;
                 for (int r = 0; r < ch.m; ++r)
-                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot, mat.swz && !mat.hb);
+                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, mat, s.pd, r, slot);
                 s.pd.rows = slot;
                 prep_j = j;
             }
