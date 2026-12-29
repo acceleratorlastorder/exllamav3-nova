@@ -50,6 +50,7 @@ class Generator:
     _decode_hot = False
     _nova_copy = False
     _nova_predraft = False
+    _nova_prompt_vocab = False
 
     def __init__(
         self,
@@ -516,6 +517,9 @@ class Generator:
             and not self.draft_recurrent and not draft_model.caps.get("block_draft")
             and not draft_model.caps.get("draft_uses_target_cache")
         )
+        self._nova_prompt_vocab = (
+            self._nova_copy and os.environ.get("EXL3_NOVA_PROMPT_VOCAB") == "1"
+        )
         self.nova_skipped_rounds = 0
         if _nemo_sparse:
             sparse_draft_head = _nemo_cap
@@ -909,6 +913,12 @@ class Generator:
         if self._nova_predraft and adaptive_job is not None and policy is None and draft_window:
             proposal = nova_draft.prompt_copy(self, adaptive_job)
         if proposal is None and self.sparse_head is not None and draft_window > 0:
+            if (self._nova_prompt_vocab and adaptive_job is not None
+                    and not adaptive_job.sparse_head_seeded):
+                if nova_draft.prime_prompt(self.sparse_head, adaptive_job):
+                    if not getattr(self, "_nova_vocab_used", False):
+                        logger.info("Nova SM86: refreshed draft vocabulary before the first proposal")
+                        self._nova_vocab_used = True
             self._sparse_flag = self.sparse_head.round_flag()
             # A handful of prompt identifiers is a poor substitute for the full
             # vocabulary. Use the original MTP head until the shortlist grows.

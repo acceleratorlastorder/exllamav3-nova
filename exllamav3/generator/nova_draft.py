@@ -29,6 +29,28 @@ def for_job(generator, job):
     return AdaptiveDraft(generator.draft_calibrator)
 
 
+def prime_prompt(head, job):
+    """Make a new text prompt available to the MTP head before its first lookup.
+
+    Prompt weight does not advance the normal generated-token rebuild counter.
+    Require enough evidence for the prompt alone to populate the sparse head.
+    Use the same frequency, replacement and device logic as ordinary maintenance.
+    """
+    if (job.sparse_head_seeded or job.new_tokens != 0 or job.mtp_last_hidden is None
+            or len(job.sequences) != 1 or job.embeddings or not job.is_prefill_done()
+            or not head.enabled or head.linear.lora_a_tensors or head.prompt_weight <= 0):
+        return False
+    ids = job.sequences[0].sequence_ids
+    if len(ids) * head.prompt_weight < head.min_evidence:
+        return False
+    head.observe(ids.torch(), head.prompt_weight)
+    head.since_rebuild = max(head.since_rebuild, head.rebuild_interval)
+    head.maintain()
+    # The normal post-verify path now observes only the tokens just emitted.
+    job.sparse_head_seeded = True
+    return True
+
+
 def prompt_copy(generator, job):
     """Return (proposals, prompt offset) before MTP, never an unverified output.
 
