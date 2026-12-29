@@ -4,6 +4,8 @@
 
 The [short-request trial](SHORT_VOCAB.md) compares three draft vocabulary settings and includes a local replay command. The [initial prompt vocabulary trial](PROMPT_VOCAB.md) covers the long-context change, earlier measurements and sampler recovery checks.
 
+The [DSA indexer trial](DSA.md) measures shared key reads during verification and an optional INT8 index. The two settings work independently. Both keep the main KV cache at Q4/Q4.
+
 ## Changes under evaluation
 
 | ExLlamaV3 source | Nova integration | Default |
@@ -14,6 +16,8 @@ The [short-request trial](SHORT_VOCAB.md) compares three draft vocabulary settin
 | [#856](https://github.com/turboderp-org/exllamav3/pull/856) · `b625db04` | Send a prompt match to the target verifier before calling the MTP head. Repair the skipped cache position and accepted prefix in one pass. | `EXL3_NOVA_PREDRAFT=1` to enable |
 | [#551](https://github.com/turboderp-org/exllamav3/pull/551) · `0865d9ea` | Group GDN checkpoint transfers, cap pinned host storage per process and wait for each contributing stream before publishing a checkpoint. | `EXL3_NOVA_STASH_MB=512` for a 512 MiB budget |
 | [Nova prompt vocabulary](SHORT_VOCAB.md) | Refresh before the first MTP proposal when the head is ready or the prompt supplies enough observations on its own. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
+| [Nova DSA verification](DSA.md) | Reuse each key tile across two to five queries in a single-sequence verification step. | `EXL3_NOVA_DSA_VERIFY=1` to enable |
+| [Nova DSA storage](DSA.md) | Pack each 128-value normalized index key with eight group scales. This can change the selected positions. | `EXL3_NOVA_DSA_INT8=1` to enable |
 | [#746](https://github.com/turboderp-org/exllamav3/pull/746) · `30f481c5` | Report sampler and filter failures to the affected job and allow other jobs to continue. | Active |
 
 The prompt path requires single-sequence NemoChonk with Nova sparse MTP, a four-token draft and a 15-token hybrid window. It proposes only spans fully contained in the prompt. A four-token match is sufficient to resume near a recent verified copy following an edit. Every proposal still goes through target verification. Adaptive draft depth, images, constraints, forced output and stateful samplers disable this shortcut.
