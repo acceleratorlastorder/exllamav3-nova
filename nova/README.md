@@ -2,9 +2,9 @@
 
 Nova is a source fork of [ExLlamaV3 v1.7.6](https://github.com/turboderp-org/exllamav3/tree/v1.7.6) for single-GPU NemoChonk inference. The upstream license and history are retained. The reference hardware is an RTX 3090 with CPU expert offload. The additional kernels target SM86 and are optional.
 
-[Experimental branch and PR results](DEVELOPMENT.md) · [Measured results and roadmap](ROADMAP.md) · [Original license](../LICENSE)
+[Release validation](VALIDATION.md) · [Changes and results](DEVELOPMENT.md) · [Measured results and roadmap](ROADMAP.md) · [Original license](../LICENSE)
 
-The local release tag is `nova-v1.7.6.2`. Python retains the upstream version so that the matching 1.7.6 native extension can load. Use `git describe --tags --always` to identify the Nova revision.
+Python retains the upstream version so that the matching 1.7.6 native extension can load. Use `git describe --tags --always` to identify the Nova revision. Rebuild the native extension from this checkout to use the fixed Split-K summation order.
 
 ## Build and test
 
@@ -154,7 +154,7 @@ bash nova/check.sh
 
 Look for `Nova SM86 active | short Split-K` on the first eligible call. The tuner still chooses the tile size and number of splits. Only the tested combinations of dimensions, precisions and launch parameters use the new kernel. For other combinations the dispatch stays unchanged.
 
-On `nova-dev` both kernels add the split partials in the same fixed order. Run `bash nova/check.sh --splitk` to check the partials and final results bit for bit. Unset `EXL3_NOVA_SPLITK` and restart the worker to use ordinary projections. Both paths retain the ordering change in a rebuilt native extension.
+Both kernels add the split partials in the same fixed order. Run `bash nova/check.sh --splitk` to check the partials and final results bit for bit. Unset `EXL3_NOVA_SPLITK` and restart the worker to use ordinary projections. Both paths retain the ordering change in a rebuilt native extension.
 
 For an isolated comparison on an RTX 3090, run the following in the CUDA build environment with PyTorch installed. This compiles a standalone test against the checkout. It needs no model weights or installed Nova extension.
 
