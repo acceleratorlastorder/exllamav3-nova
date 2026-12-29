@@ -18,11 +18,14 @@ position while the distribution is unchanged.
 Model role "dense-llama".
 """
 
+import asyncio
+
 import pytest
 import torch
 
 import exllamav3.generator.generator as gen_mod
 from exllamav3 import Generator, Job, Filter
+from exllamav3.generator.async_generator import AsyncGenerator, AsyncJob
 from exllamav3.generator.sampler import (
     AdaptivePSampler,
     ArgmaxSampler,
@@ -319,3 +322,34 @@ def test_sampling_completes(gen, tok, ids):
         seq, acc, rej = run_job(gen, tok, no_batch_readback = flag,
                                 input_ids = ids, sampler = CategoricalSampler(temperature = 1.0))
         assert len(seq) > len(ids), f"job produced no new tokens (flag={flag})"
+
+
+def test_async_sampler_failure_leaves_peer_and_next_request_running(lm, tok, ids):
+    """Exercise the shared iteration task, actual model caches and per-request error queue."""
+    class BrokenSampler(ArgmaxSampler):
+        def forward(self, *args, **kwargs):
+            raise ValueError("deliberate sampler failure")
+
+    async def drain(job):
+        updates = [update async for update in job]
+        assert updates[-1]["eos"] and job.job.new_tokens > 0
+
+    async def exercise():
+        g = AsyncGenerator(model = lm.model, cache = lm.cache, tokenizer = tok,
+                           max_batch_size = 2, ngram_match_min = 4)
+        def launch(name, sampler):
+            return AsyncJob(g, input_ids = ids, max_new_tokens = 16, identifier = name,
+                            cache_salt = name, sampler = sampler)
+        try:
+            bad = launch("broken", BrokenSampler())
+            healthy = launch("healthy", ArgmaxSampler())
+            with pytest.raises(ValueError, match = "deliberate sampler failure"):
+                await drain(bad)
+            await drain(healthy)
+            await drain(launch("followup", ArgmaxSampler()))
+            assert not g.jobs and g.error is None
+            assert g.generator.num_remaining_jobs() == 0
+        finally:
+            await g.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout = 60))

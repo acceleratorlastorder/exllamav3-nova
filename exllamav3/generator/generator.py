@@ -2077,6 +2077,21 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    def _guard_job(self, job, failures: dict, fn, *args):
+        """Isolate per-job sampling errors until the batch has settled its cache positions."""
+        if id(job) in failures:
+            return None
+        try:
+            return fn(*args)
+        except Exception as e:
+            # Accelerator errors can surface on an unrelated readback in this batch.
+            if isinstance(e, (MemoryError, torch.OutOfMemoryError, torch.cuda.CudaError,
+                              getattr(torch.cuda, "AcceleratorError", ()))):
+                raise
+            failures[id(job)] = (job, e)
+            return None
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None, *, nova_copy: bool = False):
         mtp_stepped = getattr(self, "_mtp_stepped", False)
         self._mtp_stepped = False
@@ -2218,6 +2233,10 @@ class Generator:
         # job.mtp_last_hidden, but position K still needs its K/V written when the rewind lands at K.
         pre_mtp_hidden = [job.mtp_last_hidden for job in batch_jobs] if private_mtp and not mtp_stepped else None
 
+        # Jobs that raised this round, by id: reaped once the round's positional bookkeeping is done,
+        # and skipped by the drafter-state updates below
+        failures = {}
+
         # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
         # queued GPU execution as much as possible.
         for job in batch_jobs:
@@ -2228,12 +2247,13 @@ class Generator:
                 if f.use_background_worker():
                     job.logit_masks.append(None)
                 else:
-                    job.logit_masks.append(f.get_next_logit_mask())
+                    job.logit_masks.append(self._guard_job(job, failures, f.get_next_logit_mask))
 
         # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed
         for job in batch_jobs:
-            job.prepare_logit_mask()
-            job.prepare_sampling_past_ids()
+            if id(job) in failures: continue
+            self._guard_job(job, failures, job.prepare_logit_mask)
+            self._guard_job(job, failures, job.prepare_sampling_past_ids)
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -2286,27 +2306,38 @@ class Generator:
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
                 token_logits = batch_logits[a:b, :, :]
-                sampled = job.receive_logits(token_logits)
-                next_token = sampled[0]
-                if next_token.is_cuda and next_token.numel() == 1:
-                    k = len(launched)
-                    pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
-                    sampled = (pinned[k:k + 1],) + sampled[1:]
+                # A job that raises here is reaped after the round; it keeps its slot in ``launched`` so
+                # the collect below still writes one bookkeeping entry per job, in batch order
+                sampled = self._guard_job(job, failures, job.receive_logits, token_logits)
+                if sampled is not None:
+                    next_token = sampled[0]
+                    if next_token.is_cuda and next_token.numel() == 1:
+                        k = len(launched)
+                        pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
+                        sampled = (pinned[k:k + 1],) + sampled[1:]
                 launched.append((job, token_logits, sampled))
             if launched:
                 self._sync_verify_pass(batch_logits.device)
                 # The sampled tokens are the next forward's inputs
-                self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
+                self.model.prefetch_tokens([
+                    t for _, _, s in launched if s is not None for t in s[0].view(-1).tolist()
+                ])
 
-            for job, token_logits, (next_token, next_k_tokens, next_k_probs, next_prob) in launched:
-                eos, sampled_token, rq = job.receive_sample(
-                    token_logits,
-                    next_token,
-                    next_k_tokens,
-                    next_k_probs,
-                    next_prob,
-                    results,
+            for job, token_logits, logits_sampled in launched:
+                if logits_sampled is None:
+                    # Failed before sampling: the round's bookkeeping still needs its entry
+                    accepted_lengths.append(0)
+                    continue
+                next_token, next_k_tokens, next_k_probs, next_prob = logits_sampled
+                sampled = self._guard_job(
+                    job, failures, job.receive_sample,
+                    token_logits, next_token, next_k_tokens, next_k_probs, next_prob, results,
                 )
+                if sampled is None:
+                    # Reaped after the round; this job contributed no token to the round's bookkeeping
+                    accepted_lengths.append(0)
+                    continue
+                eos, sampled_token, rq = sampled
                 # Single-token rewinds need no batch cleanup, but the post-batch draft carry update must still be
                 # suppressed so it doesn't resurrect a stale MTP state
                 if job.checkpoint_rewound:
@@ -2341,6 +2372,8 @@ class Generator:
                 if a == b: continue
                 r = row
                 row += 1
+                if id(job) in failures:
+                    continue
                 batchable = (
                     not _NO_BATCH_READBACK
                     and b - a == 1
@@ -2369,12 +2402,15 @@ class Generator:
                     # RNG draw count identical to the serial loop for downstream rewind equivalence.
                     for _ in range(W):
                         job.rng.randint(0, (1 << 32) - 1)
-                    tokens = job.sampler.forward(
+                    tokens = self._guard_job(
+                        job, failures, job.sampler.forward,
                         job_logits,
                         None,
                         0,
                         self.tokenizer,
                     )
+                    if tokens is None:
+                        continue
                     if tokens.is_cuda:
                         dst = pinned_w[r:r + 1, :W]
                         dst.copy_(tokens.view(1, W), non_blocking = True)
@@ -2388,20 +2424,30 @@ class Generator:
                 else:
                     staged = []
                     for i in range(W):
-                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        sampled = self._guard_job(job, failures, job.receive_logits, job_logits[:, i:i + 1, :])
+                        if sampled is None:
+                            break
                         is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                         if is_cuda:
                             pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
                             sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
                         staged.append((sampled, False))
-                staged_jobs[id(job)] = (staged, rng_state)
+                if id(job) not in failures:
+                    staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
+                if id(job) in failures:
+                    # Already failed earlier in the round (a filter, or pass 1's readback): keep the
+                    # bookkeeping entry and leave its state to the reaper
+                    accepted_lengths.append(0)
+                    j += 1
+                    continue
                 job_logits = batch_logits[a:b, :, :]
                 accepted_length = 1
                 rejected = 0
+                sampled_token = None
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -2423,17 +2469,22 @@ class Generator:
                     if staged is not None:
                         (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
                     else:
-                        next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
-                            token_logits,
-                        )
-                    eos, sampled_token, rq = job.receive_sample(
-                        token_logits,
-                        next_token,
-                        next_k_tokens,
-                        next_k_probs,
-                        next_prob,
-                        results,
+                        logits_sampled = self._guard_job(job, failures, job.receive_logits, token_logits)
+                        if logits_sampled is None:
+                            accepted_length, sampled_token, rejected = 0, None, -1
+                            break
+                        next_token, next_k_tokens, next_k_probs, next_prob = logits_sampled
+                    sampled = self._guard_job(
+                        job, failures, job.receive_sample, token_logits,
+                        next_token, next_k_tokens, next_k_probs, next_prob, results,
                     )
+                    if sampled is None:
+                        # The job is reaped after the round: the remaining logit positions extend a
+                        # sequence that is going away. Zero and None keep the rest of the round -- the
+                        # settle rewind, the draft stats and the prefetch -- off its state
+                        accepted_length, sampled_token, rejected = 0, None, -1
+                        break
+                    eos, sampled_token, rq = sampled
 
                     # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
                     # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
@@ -2498,12 +2549,17 @@ class Generator:
                                     job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
                                     job.logit_masks.append(None)
                                 else:
-                                    job.logit_masks.append(f.get_next_logit_mask())
+                                    job.logit_masks.append(
+                                        self._guard_job(job, failures, f.get_next_logit_mask)
+                                    )
                                     job.filter_futures.append(None)
 
                             # Update masks and past IDs
-                            job.prepare_logit_mask()
-                            job.prepare_sampling_past_ids()
+                            self._guard_job(job, failures, job.prepare_logit_mask)
+                            self._guard_job(job, failures, job.prepare_sampling_past_ids)
+                            if id(job) in failures:
+                                accepted_length, sampled_token, rejected = 0, None, -1
+                                break
 
                 if staged is not None and positions_used < W:
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
@@ -2527,14 +2583,25 @@ class Generator:
                             accepted_length - 1,
                         ))
 
-                # The last sampled token leads the next forward
-                self.model.prefetch_tokens([sampled_token.item()])
+                # The last sampled token leads the next forward. A job reaped for a failed sample has none
+                if sampled_token is not None:
+                    self.model.prefetch_tokens([sampled_token.item()])
 
                 accepted_lengths.append(accepted_length)
                 j += 1
 
+        # A job that raised kept its round's accepted length at 0 and its rejected count at -1: the
+        # consumers below update drafter state, so they skip it instead of reading those sentinels
+        failed_ids = failures.keys()
+
         if self.sparse_head is not None:
-            self._sparse_head_update(batch_jobs, accepted_lengths)
+            if failed_ids:
+                valid = [(job, length) for job, length in zip(batch_jobs, accepted_lengths)
+                         if id(job) not in failed_ids]
+                if valid:
+                    self._sparse_head_update(*zip(*valid))
+            else:
+                self._sparse_head_update(batch_jobs, accepted_lengths)
 
         # Update the draft-confidence calibration with this round's verification outcomes (any
         # draft-model mode)
@@ -2549,7 +2616,7 @@ class Generator:
                 conf = st["conf"][row]
                 ids_full = st["ids"][row]
                 row += 1
-                if id(job) in rewound_jobs:
+                if id(job) in rewound_jobs or id(job) in failed_ids:
                     continue
                 a = accepted_length - 1
                 for i in range(a):
@@ -2571,8 +2638,8 @@ class Generator:
                     continue
                 accepted_drafts = accepted_lengths[accepted_idx] - 1
                 accepted_idx += 1
-                if id(job) in rewound_jobs or job.recurrent_state is None:
-                    continue   # a checkpoint rewind replaced the pair
+                if id(job) in rewound_jobs or id(job) in failed_ids or job.recurrent_state is None:
+                    continue   # a checkpoint rewind replaced the pair; a failed sample left no accepted token
                 ds = job.recurrent_state.draft
                 ds.rewind(max(0, ds.last_history - accepted_drafts))
 
@@ -2592,6 +2659,7 @@ class Generator:
                 if (
                     draft_tokens is None
                     or id(job) in rewound_jobs
+                    or id(job) in failed_ids
                     or id(job) in completed_set
                     or id(job) in requeue_set
                 ):
@@ -2625,14 +2693,19 @@ class Generator:
                 # prefill instead; its length 0 skips the write (and the rollback)
                 drafting = [job for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]) if a != b]
                 update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
-                lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
+                lengths = [0 if id(job) in rewound_jobs or id(job) in failed_ids
+                           or job.recurrent_state is None else n
                            for job, n in zip(drafting, accepted_lengths)]
-            self.draft_model.update_kv_from_target(
-                target_hidden = p_export_states,
-                cache = self.draft_cache,
-                lengths = lengths,
-                params = update_params,
-            )
+            # A round where nothing was accepted -- every job failed, or all of them were rewound --
+            # has no target state to write: update_kv_from_target sizes its projection from
+            # max(lengths), which a row of zeroes would feed it an empty tensor
+            if max(lengths, default = 0) > 0:
+                self.draft_model.update_kv_from_target(
+                    target_hidden = p_export_states,
+                    cache = self.draft_cache,
+                    lengths = lengths,
+                    params = update_params,
+                )
 
         # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
@@ -2641,7 +2714,7 @@ class Generator:
             # A zero draft window or a batch peer without a carry skips the MTP pass for the whole batch
             # (even when a hybrid suffix match still supplies proposals). Populate position K's K/V here
             # after _sync_verify_pass() has handed CPU MoE hot-polling to the draft worker.
-            if nova_copy:
+            if nova_copy and not failed_ids:
                 # The skipped head never wrote K. Restore K and the accepted
                 # prefix in a single pass, starting with the previous carry.
                 # No rejected row can enter the private draft cache.
@@ -2652,7 +2725,8 @@ class Generator:
             elif pre_mtp_hidden is not None:
                 # At position zero use the same zero state as prompt prefill. A retry after a rewind
                 # also has no carry, but its input is unchanged and already has valid K/V.
-                rows = [i for i in range(len(pre_mtp_hidden)) if pre_mtp_hidden[i] is not None or not seq_kvp[i]]
+                rows = [i for i, job in enumerate(batch_jobs)
+                        if id(job) not in failed_ids and (pre_mtp_hidden[i] is not None or not seq_kvp[i])]
                 if rows:
                     hidden = [pre_mtp_hidden[i] if seq_kvp[i] else torch.zeros_like(target_hidden[:1, :1])
                               for i in rows]
@@ -2672,6 +2746,8 @@ class Generator:
                 accepted_length = accepted_lengths[accepted_idx]
                 accepted_idx += 1
 
+                if id(job) in failed_ids:
+                    continue
                 # On a banned-string rewind the retry reuses its input token. If it falls inside
                 # this window, repair through that input, not through the abandoned proposals.
                 rewound = id(job) in rewound_jobs
@@ -2706,10 +2782,20 @@ class Generator:
                     s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
                 ]
 
+        num_jobs = self.num_remaining_jobs()
+        # Jobs whose sampling raised this round are reaped here: logit_mapping, batch_states and
+        # accepted_lengths above index them positionally, so their pages and recurrent state have
+        # to survive the round's bookkeeping
+        if failures:
+            # A sampler may have appended an event before raising. A second EOS
+            # would remove the job from the async queue before its error arrives.
+            results[:] = [r for r in results if id(r.get("job")) not in failed_ids]
+            for job_, error in failures.values():
+                self.reap_failed_job(job_, error, results)
+
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
         # recurrent state.
-        num_jobs = self.num_remaining_jobs()
         for job in completed_jobs + requeuing_jobs:
             if getattr(job, "_nova_draft", None) is not None and job in completed_jobs:
                 job._nova_draft.report()
