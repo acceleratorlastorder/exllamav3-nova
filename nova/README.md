@@ -164,6 +164,24 @@ bash nova/check.sh --splitk --benchmark > splitk.csv
 
 The test exercises all 17 layouts with two through five rows, including graph replay. It writes 15 interleaved CUDA event samples per case to the CSV file in microseconds per launch. Omit `--benchmark` to run just the numerical checks.
 
+## Optional FP32 verification gate on SM86
+
+The [verification gate](GATE.md) computes the scores that NemoChonk uses to choose experts. It reads the existing half-precision inputs and gate weights and accumulates in FP32. The grouped selection and routing weights still use the original DS3 kernel.
+
+Build the [companion kernels](#build-and-test) and use the following settings in the worker's shell before importing ExLlamaV3.
+
+```bash
+bash nova/build.sh
+source nova/sm86.env
+export EXL3_NOVA_PREFILL=1 EXL3_MOE_CPU_SLOTS=8
+export EXL3_NOVA_VERIFY=1 EXL3_NOVA_GATE=1
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python3 nova/checks/check_gate.py --benchmark > gate.csv
+```
+
+The last command checks 384 CUDA graph replays against the local PyTorch FP32 matmul and measures the projection at two through five rows. Omit `--benchmark` and the redirection to run just the checks. The exact order of FP32 sums can depend on the GPU and library build. Check a new installation before enabling the switch.
+
+Look for `Nova SM86 active | FP32 verification gate` when a graph is captured. The gate requires the [verification graphs](#optional-verification-graphs-on-sm86), 3,072 input features, 512 experts and ten selections. One-row decoding and prefill keep their usual paths. The older `EXL3_NOVA_ROUTER=1` experiment takes precedence. The gate defaults to off. Unset `EXL3_NOVA_GATE` and restart the worker to revert.
+
 ## Optional CPU and GPU handoff on SM86
 
 The [handoff experiment](SIGNAL.md) uses the same [native build steps](#optional-avx2-expert-kernel-on-linux) as the AVX2 extension. Rebuild from this revision before testing. The CPU kernel choice is independent. To try the handoff after setting the native import path, run the following in a dedicated shell.

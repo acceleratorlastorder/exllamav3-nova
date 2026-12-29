@@ -5,9 +5,9 @@ the attention call remain live. The graphs only refer to device buffers.
 """
 import torch
 
-from .block_sparse_mlp_routing import routing_ds3
+from .block_sparse_mlp_routing import _ds3_group, _routing_buffers, routing_ds3
 from .linear import has_runtime_lora, lora_epoch
-from . import nova_verify_moe
+from . import nova_verify_gate, nova_verify_moe
 from ..util.tensor import g_tensor_cache
 
 
@@ -105,7 +105,12 @@ class _VerifyPlan:
             self.route.capture_begin(pool=pool, capture_error_mode="thread_local")
             try:
                 pre = self.pre.view(n, 3072)
-                self.selected, self.weights = m.routing_fn(n, m.routing_cfg, pre, params)
+                logits = nova_verify_gate.project(m.routing_cfg, pre)
+                if logits is None:
+                    self.selected, self.weights = m.routing_fn(n, m.routing_cfg, pre, params)
+                else:
+                    _, ids, weights = _routing_buffers(m.routing_cfg, n, pre.device)
+                    self.selected, self.weights = _ds3_group(m.routing_cfg, logits, ids, weights)
                 self.latent = m.latent_in.forward(pre, params)
             finally:
                 self.route.capture_end()

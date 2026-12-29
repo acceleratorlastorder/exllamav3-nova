@@ -53,7 +53,7 @@ def check():
 class _Split:
     """Small exact arithmetic stand-in for two layers sharing ordered graph scratch."""
 
-    routing_cfg = None
+    routing_cfg = NS(num_experts=1, gate_tensor=None)
     expert_size = 768
 
     def __init__(self, layer, device):

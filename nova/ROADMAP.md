@@ -25,6 +25,7 @@ The first Nova revision keeps upstream ExLlamaV3 v1.7.6 as its parent. The tags 
 | [CPU scheduling for repeated experts](WORKERS.md) | `EXL3_NOVA_WORKERS=1` | Optional on 11 AVX2 workers. The gap before GPU collection fell 13.8% in a mixed code trace. Generation changed +0.22% in 44 fixed replays and +0.11% in 64 ordinary pairs. |
 | [CUDA graphs for MTP drafting](DRAFT.md) | `EXL3_NOVA_DRAFT_GRAPH=1` | Optional on SM86 for one GPU draft block. Draft time fell 16.6% in 6,619 matched rounds. Generation changed +1.67% on replay and +0.90% in 64 ordinary pairs. |
 | [Short split-K projections](SPLITK.md) | `EXL3_NOVA_SPLITK=1` | Optional on SM86 for selected 2–5 row EXL3 products. Target and sampling time changed -1.53% on replay. Generation changed +1.46% with fixed work and +2.02% on ordinary requests. |
+| [FP32 verification gate](GATE.md) | `EXL3_NOVA_GATE=1` | Optional on SM86 with verification graphs. Gate projection time changed -56.92% across 28 layers. Generation changed +2.06% with fixed work and +2.14% on ordinary requests. |
 
 ## Fresh 32K prefill
 

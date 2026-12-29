@@ -250,6 +250,10 @@ def routing_ds3(bsz, cfg, y, params):
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
         logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor_f32)
         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+    return _ds3_group(cfg, logits, selected_experts, routing_weights)
+
+
+def _ds3_group(cfg, logits, selected_experts, routing_weights):
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
