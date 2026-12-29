@@ -517,9 +517,12 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     vis.unload()
 
 
-@pytest.mark.parametrize("quant,sysmem", [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("quant,sysmem,packed,verify", [
+    (False, False, False, False), (False, True, False, False), (True, True, False, False),
+    (True, False, True, False), (True, False, False, True), (True, False, True, True),
+])
 @torch.inference_mode()
-def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
+def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, packed, verify, device):
     """BC_Attention + DSAIndexer (NoPE) + QSAHotCache parity against eager path across dense,
     threshold-crossing, sparse, multi-query (MTP verify), and mixed-length batched decode."""
     from exllamav3.modules import Attention, Linear, LayerNorm
@@ -530,9 +533,11 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
     from exllamav3.cache import CacheLayer_fp16, CacheLayer_quant
     from testlib.exl3 import rand_scale, rand_trellis
 
+    if (packed or verify) and (torch.version.hip is not None or torch.cuda.get_device_capability(device) != (8, 6)):
+        pytest.skip("Nova DSA is specific to SM86")
     # Non-power-of-two hidden_size (384 = 3 * 128) exercises masked _dsa_layernorm_kernel
     H, qh, kvh, hd = 384, 16, 1, 128
-    idx_h, idx_d, topk = 4, 64, 64
+    idx_h, idx_d, topk = 4, 128 if packed or verify else 64, 64
     max_tok = 1024
     gen = torch.Generator().manual_seed(17)
 
@@ -576,6 +581,8 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
         },
     )
     dsa.device = device
+    dsa.nova_int8 = packed  # Exercise the packed format with a small synthetic top-k.
+    dsa.nova_dsa_verify = verify
     attn = Attention(
         config = None, key = "m", layer_idx = 0, hidden_size = H, head_dim = hd,
         num_q_heads = qh, num_kv_heads = kvh, rope_settings = None, sm_scale = None,
@@ -603,6 +610,7 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
     layer_bc.alloc(device)
     layer_ref.alloc(device)
     try:
+        assert (layer_bc.pooled.dtype == torch.int8) == packed
         bca = bc_mod.build_bc_attn(attn, layer_bc)
         assert bca is not None and bca.qsa and bca.qsa_dsa
         assert (bca.hot is not None) == sysmem
@@ -613,6 +621,8 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
             (1, 2, [100], 4),       # sparse MTP verify (q_len=2)
             (2, 1, [30, 100], 4),   # mixed-length batch (one < topk, one > topk)
         ]
+        if verify:
+            cases.append((1, 5, [254], 5))  # full MTP window with page crossing
         for bsz, q_len, init_lens, n_steps in cases:
             pages_per_seq = (max_tok // 256) // bsz
             bt = torch.arange(bsz * pages_per_seq, dtype = torch.int32, device = device).view(bsz, pages_per_seq)
@@ -643,6 +653,7 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
                 torch.testing.assert_close(y_bc.float(), y_ref.float(), rtol = 1e-2, atol = 1e-2)
                 seqlens += q_len
 
+        assert getattr(bca, "_nova_dsa_reported", False) == verify
         if layer_bc.hot is not None:
             st = layer_bc.hot.state.cpu().tolist()
             assert st[4] > 0, "QSAHotCache recorded 0 lookups"

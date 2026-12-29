@@ -343,7 +343,7 @@ class BCAttn:
             self.qsa_layer = qsa_layer
             self.qsa_threshold = idx.sparse_threshold()
             self.qsa_dsa = isinstance(idx, DSAIndexer)
-            qsa_pool_plane = qsa_layer.pooled.view(-1, idx.head_dim)
+            qsa_pool_plane = qsa_layer.pooled.flatten(0, 1)
             if self.qsa_dsa:
                 dsa_q_in_norm_w = idx.q_input_norm.weight.data.half().contiguous()
                 dsa_q_in_norm_b = (
@@ -764,7 +764,7 @@ class BCAttn:
     def _configure_qsa(self, bsz: int, q_len: int, regime: int):
         import triton
         from .mla_triton import _mla_plane_update_kernel
-        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel, fewq_grid_y
+        from .dsa_triton import _dsa_append_i8_kernel, _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel, fewq_grid_y
         from .qsa_triton import (
             _qsa_stage_kernel,
             _qsa_pool_update_kernel,
@@ -783,6 +783,10 @@ class BCAttn:
             return self._static_r(tag, shape, R, dtype)
 
         pr32 = self._pointer_range_32()
+        packed_idx = self.qsa_dsa and self.qsa_layer.pooled.dtype == torch.int8
+        if packed_idx:
+            assert Di == 128 and self.qsa_layer.pooled.shape[-1] == 144
+        pool_ptr = "*i8:16" if packed_idx else "*fp16:16"
         dsa_qin = dsa_knorm = None
         k_dsa_q_norm = k_dsa_k_norm = None
         if self.qsa_dsa:
@@ -803,11 +807,14 @@ class BCAttn:
                 2 if Di <= 256 else 4, 1, pointer_range_32 = ROCM,
             )
             k_stage = None
-            k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
-                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+            append_args = dict(page_size = PAGE_SIZE)
+            if not packed_idx:
+                append_args.update(D = Di, DST_D = 0, DST_OFF = 0)
+            k_raw_append = _compile_kernel(dev, _dsa_append_i8_kernel if packed_idx else _mla_plane_update_kernel,
+                {"rows_new": "*fp16:16", "plane_cache": pool_ptr, "block_table": "*i32:16",
                  "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
-                | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
-                dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
+                | {n: "constexpr" for n in append_args},
+                append_args, 1 if packed_idx else 2, 2, pointer_range_32 = pr32)
             k_pool_update = None
             if regime == 1:
                 dsa_qin = sbuf("bca_dsa_qin", R, self.hidden_size)
@@ -896,25 +903,38 @@ class BCAttn:
             indices = None if self.qsa_dsa else sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
             fewq_sig = {
-                "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
+                "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": pool_ptr,
                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32",
-            } | {n: "constexpr" for n in (
-                "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
-                "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
+            }
             fewq_consts = dict(
-                H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
-                DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+                S_stride = s_max, scale = float(idx.scale), SEQ = q_len, EPP = PAGE_SIZE // cr,
             )
+            fewq_fn, warps = _dsa_indexer_fewq_kernel, 8
+            if (self.qsa_dsa and idx.nova_dsa_verify and not mr and 2 <= q_len <= 5
+                    and (Hi, Di, cr) == (4, 128, 1) and not self.qsa_layer.sysmem
+                    and self.k_bits == self.v_bits == 4):
+                from .dsa_triton import _dsa_indexer_verify_kernel
+                fewq_fn = _dsa_indexer_verify_kernel
+                warps = 4 if packed_idx else 8
+                fewq_consts.update(GROUP = 4 if q_len <= 4 else 8)
+                if not getattr(self, "_nova_dsa_reported", False):
+                    print("Nova SM86 active | shared DSA keys for verification | layer",
+                          self.qsa_layer.attention.layer_idx, flush = True)
+                    self._nova_dsa_reported = True
+            else:
+                fewq_consts.update(
+                    H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di, compress_rate = cr,
+                    MULTIROW = mr, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+                )
+            fewq_sig.update({n: "constexpr" for n in (*fewq_consts, "BLOCK_N")})
             # Halve BLOCK_N until the key tile fits shared memory (e.g. Turing sm_75: 65536 B
             # without cp.async needs 64 instead of 128). The kernel grid-strides its tiles and
             # s_max is a multiple of 128, so every value in the ladder divides it evenly.
             k_fewq, fewq_block_n = _compile_kernel_ladder(
-                dev, _dsa_indexer_fewq_kernel, fewq_sig, fewq_consts,
-                "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = pr32)
+                dev, fewq_fn, fewq_sig, fewq_consts,
+                "BLOCK_N", halving_ladder(128, 32), warps, 2, pointer_range_32 = pr32)
             fewq_gy = fewq_grid_y(dev, R, s_max // fewq_block_n)
 
             if not self.qsa_dsa:

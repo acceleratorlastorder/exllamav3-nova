@@ -711,6 +711,74 @@ def _dsa_attn_combine_kernel(
     tl.store(out + base_h[:, None] + offs_d[None, :], o.to(tl.float16),
              mask = valid_h[:, None] & valid_d[None, :])
 
+
+@triton.jit
+def _dsa_append_i8_kernel(
+    rows_new, plane_cache, block_table, cache_seqlens, num_pages_per_seq, append_len,
+    page_size: tl.constexpr,
+):
+    """Same six launch arguments as the FP16 plane append in BC_Attention."""
+    row = tl.program_id(0)
+    batch = row // append_len
+    pos = tl.load(cache_seqlens + batch) + row % append_len
+    page = tl.load(block_table + batch * num_pages_per_seq + pos // page_size)
+    token = page.to(tl.int64) * page_size + pos % page_size
+    d = tl.arange(0, 128)
+    x = tl.reshape(tl.load(rows_new + row * 128 + d), (8, 16)).to(tl.float32)
+    # Round scales before dividing so encoder and reader use the same value.
+    scale = tl.maximum(tl.max(tl.abs(x), 1) / 127.0, 5.960464477539063e-8).to(tl.float16)
+    y = x / scale.to(tl.float32)[:, None]
+    quant = tl.maximum(-127., tl.minimum(127., y + tl.where(y >= 0., 0.5, -0.5))).to(tl.int8)
+    dst = plane_cache + token * 144
+    tl.store(dst + d, tl.reshape(quant, (128,)))
+    tl.store((dst + 128).to(tl.pointer_type(tl.float16)) + tl.arange(0, 8), scale)
+
+
+@triton.jit
+def _dsa_load_keys(pool, rows, valid, D: tl.constexpr, N: tl.constexpr):
+    d = tl.arange(0, D)
+    if pool.dtype.element_ty == tl.int8:
+        tl.static_assert(D == 128)
+        q = tl.load(pool + rows[:, None] * 144 + d[None, :], mask = valid[:, None], other = 0)
+        scales = pool.to(tl.pointer_type(tl.float16)) + 64
+        s = tl.load(scales + rows[:, None] * 72 + tl.arange(0, 8)[None, :],
+                    mask = valid[:, None], other = 0.)
+        return tl.reshape(tl.reshape(q.to(tl.float16), (N, 8, 16)) * s[:, :, None], (N, D))
+    else:
+        return tl.load(pool + rows[:, None] * D + d[None, :], mask = valid[:, None], other = 0.0)
+
+
+@triton.jit(do_not_specialize = ["count"], debug = dsa_debug_bounds)
+def _dsa_unpack_i8_kernel(
+    pool, block_table, out, count,
+    PAGE: tl.constexpr, BLOCK: tl.constexpr, DEBUG_PAGES: tl.constexpr,
+):
+    start = tl.program_id(0) * BLOCK
+    page = tl.load(block_table + start // PAGE)
+    if DEBUG_PAGES:
+        tl.device_assert((page >= 0) & (page < DEBUG_PAGES), "DSA index unpack page OOB")
+    token = start + tl.arange(0, BLOCK)
+    valid = token < count
+    rows = page.to(tl.int64) * PAGE + token % PAGE
+    keys = _dsa_load_keys(pool, rows, valid, 128, BLOCK)
+    tl.store(out + token[:, None] * 128 + tl.arange(0, 128)[None, :], keys, mask = valid[:, None])
+
+
+def dsa_unpack_i8(pool, block_table, count, page_size):
+    """Gather one logical sequence once per prefill chunk, shared by all query tiles."""
+    block = 32
+    assert page_size % block == 0 and block_table.numel() * page_size >= count
+    assert pool.dtype == torch.int8 and pool.shape[1] == 144 and pool.is_contiguous()
+    assert block_table.device == pool.device and block_table.is_contiguous()
+    out = torch.empty((count, 128), device = pool.device, dtype = torch.half)
+    with torch.cuda.device(pool.device):
+        _dsa_unpack_i8_kernel[(triton.cdiv(count, block),)](
+            pool, block_table, out, count, page_size, block,
+            pool.shape[0] // page_size if dsa_debug_bounds else 0,
+        )
+    return out
+
+
 @triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "S_stride"],
             debug = dsa_debug_bounds)
 def _dsa_indexer_kernel(
@@ -770,8 +838,7 @@ def _dsa_indexer_kernel(
             k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
     else:
         k_rows = offs_n.to(tl.int64)
-    k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
-                mask = valid_n[:, None], other = 0.0)
+    k = _dsa_load_keys(k_idx, k_rows, valid_n, D_i, BLOCK_N)
     kt = tl.trans(k)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
@@ -883,8 +950,7 @@ def _dsa_indexer_fewq_kernel(
                     k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
             else:
                 k_rows = offs_n.to(tl.int64)
-            k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
-                        mask = valid_n[:, None], other = 0.0)                  # (N, D)
+            k = _dsa_load_keys(k_idx, k_rows, valid_n, D_i, BLOCK_N)
             logits = tl.dot(qh, tl.trans(k))                                   # (H_pad, N)
             acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None], axis = 0) * scale
             acc = tl.where(offs_n < bound, acc, -float("inf"))
@@ -898,6 +964,45 @@ def _dsa_indexer_fewq_kernel(
         for pid_n in range(mask_start, n_tiles, num_n):
             offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
             tl.store(scores + r_stride + offs_n, neg_inf, mask = offs_n < T)
+
+
+@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "num_pages_per_row"])
+def _dsa_indexer_verify_kernel(
+    q_idx, w, k_idx, scores, T, R, q_pos0, bound_max, block_table, num_pages_per_row,
+    S_stride: tl.constexpr, scale: tl.constexpr, BLOCK_N: tl.constexpr,
+    SEQ: tl.constexpr, EPP: tl.constexpr, GROUP: tl.constexpr,
+):
+    # The existing graph grid is (queries, key tiles). Flatten it to split
+    # the keys among CTAs, each of which computes every draft position.
+    tl.static_assert(2 <= SEQ and SEQ <= 5 and SEQ <= GROUP)
+    tl.static_assert(EPP % BLOCK_N == 0)
+    pid = tl.program_id(1) * SEQ + tl.program_id(0)
+    n_tiles = tl.cdiv(tl.maximum(T, 0), BLOCK_N)
+    if pid >= n_tiles:
+        return
+    rows = tl.arange(0, GROUP)
+    heads = tl.arange(0, GROUP * 4)
+    d = tl.arange(0, 128)
+    qh = tl.load(q_idx + heads[:, None] * 128 + d[None, :], mask = heads[:, None] < SEQ * 4, other = 0.)
+    wh = tl.load(w + heads, mask = heads < SEQ * 4, other = 0.).to(tl.float32)
+    bounds = tl.minimum(q_pos0 + rows + 1, bound_max)
+    for tile in range(pid, n_tiles, tl.num_programs(1) * SEQ):
+        start = tile * BLOCK_N
+        page = tl.load(block_table + start // EPP)
+        offsets = tl.arange(0, BLOCK_N)
+        cols = start + offsets
+        valid = cols < T
+        physical = page.to(tl.int64) * EPP + start % EPP + offsets
+        k = _dsa_load_keys(k_idx, physical, valid, 128, BLOCK_N)
+        logit = tl.maximum(tl.dot(qh, tl.trans(k)), 0.)
+        # Preserve the rounded products from the padded 16-head reduction.
+        # Without an explicit round, Triton contracts some pairs into an FMA.
+        h = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", constraints = "=f,f,f",
+                                      args = [logit, wh[:, None]], dtype = tl.float32, is_pure = True, pack = 1)
+        acc = tl.sum(tl.reshape(h, (GROUP, 4, BLOCK_N)), 1) * scale
+        acc = tl.where(cols[None, :] < bounds[:, None], acc, -float("inf"))
+        tl.store(scores + rows[:, None] * S_stride + cols[None, :], acc,
+                 mask = (rows[:, None] < SEQ) & valid[None, :])
 
 
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
@@ -1463,7 +1568,7 @@ def dsa_attn(
 def dsa_indexer_scores(
     q_idx,                   # (R, H_i, D_i) fp16, rope applied
     weights,                 # (R, H_i) fp16 raw head weights (H_i ** -0.5 folded in-kernel)
-    k_idx,                   # (T, D_i) fp16 key pool, rope applied; contiguous rows, or the
+    k_idx,                   # (T, D_i) fp16 or (T, 144) packed int8 keys; contiguous rows, or the
                              # flat paged pool when block_table is given
     q_pos0,                  # absolute position of query row 0
     compress_rate,
@@ -1481,6 +1586,8 @@ def dsa_indexer_scores(
     min((q_pos0 + r + 1) // compress_rate, bound_max); feed to topk. fp16 unless the caller
     hands in an fp32 backing, which keeps the scores unrounded (ext.dsa_topk takes either)."""
     R, H_i, D_i = q_idx.shape
+    if k_idx.dtype == torch.int8:
+        assert D_i == 128 and k_idx.ndim == 2 and k_idx.shape[1] == 144 and k_idx.is_contiguous()
     if scale is None:
         scale = D_i ** -0.5 * H_i ** -0.5
     T = bound_max
@@ -1520,7 +1627,7 @@ def dsa_indexer_scores(
                 )
             # kv tile ladder (smem.py); the score stride stays the caller's, tiles only shrink
             block_n = pick_config(
-                q_idx.device, "dsa_indexer_fewq", (H_i, D_i, compress_rate, epp, dbg, num_warps, num_stages, block_n),
+                q_idx.device, "dsa_indexer_fewq", (H_i, D_i, k_idx.dtype, compress_rate, epp, dbg, num_warps, num_stages, block_n),
                 halving_ladder(block_n),
                 lambda bn: shared_bytes(_dsa_indexer_fewq_kernel, f_args, **f_consts(bn), num_warps = num_warps, num_stages = num_stages))
             grid = (R, triton.cdiv(max(T, 1), block_n))
@@ -1537,7 +1644,7 @@ def dsa_indexer_scores(
                 )
             ladder = [(block_m, block_n)] + [(bm, bn) for bn in halving_ladder(block_n) for bm in halving_ladder(block_m) if (bm, bn) != (block_m, block_n)]
             block_m, block_n = pick_config(
-                q_idx.device, "dsa_indexer", (H_i, D_i, compress_rate, epp, dbg, num_warps, num_stages, ladder[0]),
+                q_idx.device, "dsa_indexer", (H_i, D_i, k_idx.dtype, compress_rate, epp, dbg, num_warps, num_stages, ladder[0]),
                 ladder,
                 lambda cfg: shared_bytes(_dsa_indexer_kernel, t_args, **t_consts(cfg), num_warps = num_warps, num_stages = num_stages))
             grid = (triton.cdiv(R, block_m), triton.cdiv(max(T, 1), block_n))

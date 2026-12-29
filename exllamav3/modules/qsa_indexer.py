@@ -761,7 +761,7 @@ class QSAIndexer(Module):
                     kp = -(-self.block_topk // 32) * 32
                     pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
                     o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
-                    pool_flat = layer.pooled.view(-1, self.head_dim)
+                    pool_flat = layer.pooled.flatten(0, 1)
                     epp = layer.pooled.shape[1]
                     bt = block_table.int()
                     window = False
@@ -808,7 +808,7 @@ class QSAIndexer(Module):
             # selected blocks through _dequant_slabs and run the fp16 row-gather kernel.
             o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
             bt = block_table.int()
-            pool_flat = layer.pooled.view(-1, self.head_dim)
+            pool_flat = layer.pooled.flatten(0, 1)
             epp = layer.pooled.shape[1]
             cr = self.compress_ratio
             kp = -(-self.block_topk // 32) * 32
@@ -1084,6 +1084,16 @@ class DSAIndexer(Module):
         self.token_budget = token_budget
         self.compress_ratio = 1
         self.block_topk = token_budget
+        pack = os.environ.get("EXL3_NOVA_DSA_INT8") == "1"
+        verify = os.environ.get("EXL3_NOVA_DSA_VERIFY") == "1"
+        nova = (
+            (pack or verify) and torch.version.hip is None
+            and getattr(config, "arch_string", None) == "NemoChonkForConditionalGeneration"
+            and (n_heads, head_dim, token_budget) == (4, 128, 2048)
+            and torch.cuda.device_count() == 1 and torch.cuda.get_device_capability() == (8, 6)
+        )
+        self.nova_int8 = nova and pack
+        self.nova_dsa_verify = nova and verify
         self.norm_eps = norm_eps
         self.weight_scale = (head_dim * n_heads) ** -0.5
         self.scale = self.weight_scale
@@ -1191,10 +1201,17 @@ class DSAIndexer(Module):
 
         k_idx = self.k_norm.forward(self.wk.forward(x, params), params, out_dtype = torch.half).contiguous()
         with torch.cuda.device(dev):
-            _mla_plane_update_kernel[(R,)](
-                k_idx, layer.pooled, bt, seqlens, bt.shape[1], seqlen,
-                page_size = layer.pooled.shape[1], D = dk, DST_D = 0, DST_OFF = 0,
-            )
+            if layer.pooled.dtype == torch.int8:
+                from .attention_fn.dsa_triton import _dsa_append_i8_kernel
+                _dsa_append_i8_kernel[(R,)](
+                    k_idx, layer.pooled, bt, seqlens, bt.shape[1], seqlen,
+                    page_size = layer.pooled.shape[1], num_warps = 1,
+                )
+            else:
+                _mla_plane_update_kernel[(R,)](
+                    k_idx, layer.pooled, bt, seqlens, bt.shape[1], seqlen,
+                    page_size = layer.pooled.shape[1], D = dk, DST_D = 0, DST_OFF = 0,
+                )
 
         if int(cache_seqlens_cpu.max().item()) + seqlen <= self.token_budget:
             return None
@@ -1204,7 +1221,7 @@ class DSAIndexer(Module):
         self,
         q_idx_b: torch.Tensor,      # (seq, H_i, D_i) fp16
         w_idx_b: torch.Tensor,      # (seq, H_i) fp16
-        k_idx_pool: torch.Tensor,   # flat (N, D_i) fp16
+        k_idx_pool: torch.Tensor,   # flat (N, D_i) fp16 or (N, 144) packed int8
         pos0: int,
         kv_len: int,
         bt_b: torch.Tensor | None,  # (npr,) int32 or None
@@ -1229,6 +1246,12 @@ class DSAIndexer(Module):
         if out is None:
             out = torch.empty((seq, k_pad), dtype = torch.int32, device = dev)
         k_sel = self.token_budget
+        # A long prefill reuses each key across many query tiles. Unpack just once,
+        # bounded to 64 MiB of temporary storage. Short queries read int8 directly.
+        if k_idx_pool.dtype == torch.int8 and bt_b is not None and seq >= 256 and kv_len <= 262144:
+            from .attention_fn.dsa_triton import dsa_unpack_i8
+            k_idx_pool = dsa_unpack_i8(k_idx_pool, bt_b, kv_len, PAGE_SIZE)
+            bt_b = None
         nemo_radix = (k_sel == 2048 and seq >= 512 and self.SEL_TILE == 32768
                       and self.SCORE_DTYPE == torch.float and k_pad == 2048
                       and _nemo_radix_enabled)
@@ -1318,7 +1341,7 @@ class DSAIndexer(Module):
         q_idx, w_idx = q_idx_state
         bsz, seq = q_idx.shape[:2]
         bt = block_table.int().contiguous()
-        k_pool = layer.pooled.view(-1, self.head_dim)
+        k_pool = layer.pooled.flatten(0, 1)
         max_kv = int(cache_seqlens_cpu.max().item()) + seq
         k_pad = -(-min(self.token_budget, max_kv) // 32) * 32
         indices = torch.empty((bsz, seq, k_pad), dtype = torch.int32, device = q_idx.device)

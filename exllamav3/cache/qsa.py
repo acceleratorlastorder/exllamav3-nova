@@ -116,8 +116,8 @@ class QSAPlanes:
     (unnormed, unroped) and per-4-token-block POOLED keys (fp32 mean -> norm -> rope at block
     start, written once a block completes). PAGE_SIZE is a multiple of the compress ratio, so
     blocks never straddle pages and page sharing / copy-on-write / defrag carry the planes along
-    with the KV they describe. The planes stay fp16 whatever the K/V storage is: they are the
-    input to every block score, and 128 + 32 values per token is small next to the K/V.
+    with the KV they describe. The planes default to fp16. The optional NemoChonk index
+    packs a token's 128 signed bytes and eight fp16 scales into one contiguous row.
 
     With sysmem=True, the large K/V tensors (and raw_k, which is only read once per 4-token block)
     live in a single mapped PinnedArena exposed as zero-copy CUDA views (pinned_cuda_view), leaving
@@ -146,7 +146,14 @@ class QSAPlanes:
         assert PAGE_SIZE % self.compress_ratio == 0
         num_pages = max_num_tokens // PAGE_SIZE
         self.raw_k_shape = (num_pages, PAGE_SIZE, self.index_head_dim)
-        self.pooled_shape = (num_pages, PAGE_SIZE // self.compress_ratio, self.index_head_dim)
+        self.pooled_dtype = torch.half
+        row_size = self.index_head_dim
+        if (not sysmem and getattr(idx, "nova_int8", False) and self.compress_ratio == 1 and row_size == 128
+                and isinstance(self, CacheLayer_quant) and self.k_bits == self.v_bits == 4):
+            # Keep scales with their token through page sharing, defrag and archival.
+            self.pooled_dtype = torch.int8
+            row_size += 2 * (self.index_head_dim // 16)
+        self.pooled_shape = (num_pages, PAGE_SIZE // self.compress_ratio, row_size)
         self.sysmem = bool(sysmem)
         if self.sysmem:
             if hot_tokens is None:
@@ -189,7 +196,10 @@ class QSAPlanes:
                     self.raw_k = self.pooled
             else:
                 super().alloc(device)
-                self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                self.pooled = torch.zeros(self.pooled_shape, dtype = self.pooled_dtype, device = device)
+                if self.pooled_dtype == torch.int8:
+                    print("Nova SM86 active | INT8 DSA index | layer", getattr(self.attention, "layer_idx", "?"),
+                          "|", self.pooled.nbytes, "bytes", flush = True)
                 self.raw_k = self.pooled if self.compress_ratio == 1 else torch.zeros(
                     self.raw_k_shape, dtype = torch.half, device = device
                 )
@@ -222,6 +232,8 @@ class QSAPlanes:
 
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
+        if self.pooled_dtype != source.pooled_dtype:
+            raise ValueError("Cannot copy pages between different index formats")
         super().copy_page(source, from_page, to_page, num_tokens)
         if self.raw_k is not self.pooled:
             self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
@@ -256,7 +268,7 @@ class QSAPlanes:
 
     @override
     def storage_size(self):
-        pooled = int(np.prod(self.pooled_shape) * torch.half.itemsize)
+        pooled = int(np.prod(self.pooled_shape) * self.pooled_dtype.itemsize)
         if self.sysmem:
             hot_vram = (
                 QSAHotCache.vram_bytes(
@@ -310,7 +322,7 @@ class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
 
 class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
     """Quantized KV cache layer (CacheLayer_quant packing, read online by the dense and the
-    gathered sparse attention kernels) with the fp16 QSA indexer planes."""
+    gathered sparse attention kernels) with QSA or DSA indexer planes."""
 
     def __init__(
         self,
