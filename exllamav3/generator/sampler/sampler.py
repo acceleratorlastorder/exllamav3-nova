@@ -3,11 +3,14 @@ import torch
 from ...tokenizer import Tokenizer
 
 class Sampler:
+    # A sampler may mutate state in forward(). Only an explicit False allows
+    # speculative calls for positions that the verifier might reject.
+    is_stateful = True
+
     def __init__(self):
         self.reqs_past_ids = False
         self.reqs_torch_seed = False
         self.is_greedy = False
-        self.is_stateful = False
 
     @abstractmethod
     def forward(

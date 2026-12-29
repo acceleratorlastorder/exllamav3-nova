@@ -62,7 +62,7 @@ def prompt_copy(generator, job):
     if (not job.is_prefill_done() or job.mtp_last_hidden is None
             or len(job.sequences) != 1 or job.embeddings or job.sam is None
             or job.filters or job.banned_strings or job.forced_ids is not None
-            or getattr(job.sampler, "is_stateful", True)
+            or getattr(job.sampler, "is_stateful", None) is not False
             or job.new_tokens < width or job.max_new_tokens - job.new_tokens <= width
             or generator.row_limited(width) != width):
         return None

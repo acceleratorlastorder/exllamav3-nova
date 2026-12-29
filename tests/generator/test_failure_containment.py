@@ -421,6 +421,56 @@ def make_decode_generator(jobs, window = 1, draft_model = None):
     return generator
 
 
+@pytest.mark.parametrize("implementation", ["sampler", "forward", "step", "stateless"])
+@pytest.mark.parametrize("accepted", [0, 1, 2])
+def test_legacy_sampler_rejected_positions(monkeypatch, implementation, accepted):
+    """Count real sampler calls when a two-token draft is partly or fully rejected."""
+    from exllamav3.generator.job import Job
+    from exllamav3.generator.sampler.custom import CustomSampler, SS_Argmax
+    from exllamav3.generator.sampler.sampler import Sampler
+
+    monkeypatch.setattr("exllamav3.generator.generator._NO_BATCH_READBACK", False)
+    calls = []
+
+    class LegacySampler(Sampler):
+        def forward(self, logits, *args, **kwargs):
+            calls.append(1)
+            return logits.argmax(-1)
+
+    class LegacyStack(CustomSampler):
+        forward = LegacySampler.forward
+
+    class LegacyStep(SS_Argmax):
+        def run(self, state):
+            calls.append(1)
+            super().run(state)
+
+    job = StubDecodeJob("legacy", token = 0)
+    g = make_decode_generator([job], window = 3)
+    g.tokenizer = None
+    job.generator = g
+    job.receive_logits = Job.receive_logits.__get__(job)
+    job.current_device_ids = job.device_logit_mask = None
+    job.return_probs, job.return_top_tokens = False, 0
+    job.rng = random.Random(31)
+    if implementation == "step":
+        job.sampler = CustomSampler([LegacyStep()])
+    elif implementation == "forward":
+        job.sampler = LegacyStack([SS_Argmax()])
+    else:
+        job.sampler = LegacySampler()
+        if implementation == "stateless":
+            job.sampler.is_stateful = False
+
+    draft = torch.tensor([[0] * accepted + [1] * (2 - accepted)])
+    g.iterate_gen([], draft_tokens = draft)
+    assert not job.deallocated
+    assert job.sample_count == accepted + 1
+    assert job.accepted_draft_tokens == accepted
+    assert job.rejected_draft_tokens == 2 - accepted
+    assert len(calls) == (3 if implementation == "stateless" else job.sample_count)
+
+
 def test_failing_receive_sample_is_contained_in_iterate_gen():
     """The sampling phase reaps a failing job like prefill does, so the round's other jobs and every
     later request keep their generator. Without it the exception escapes iterate_gen and latches
