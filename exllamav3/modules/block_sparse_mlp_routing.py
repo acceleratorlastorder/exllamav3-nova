@@ -16,6 +16,7 @@ from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
 ROUTING_CACHE_ROWS = 128
 _nova_router = os.environ.get("EXL3_NOVA_ROUTER") == "1"
+_nova_prefill_gate = os.environ.get("EXL3_NOVA_PREFILL_GATE") == "1"
 
 # Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
 # instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
@@ -210,6 +211,22 @@ def routing_std_bias(bsz, cfg, y, params):
     return selected_experts, routing_weights
 
 
+def _use_nova_prefill_gate(bsz, cfg, y, params):
+    """Restrict the Tensor Core projection to bulk NemoChonk routing on SM86."""
+    return (
+        4096 <= bsz <= 32768 and cfg.num_experts == 512 and cfg.num_experts_per_tok == 10
+        and cfg.n_group == cfg.topk_group == 1
+        and not (params.get("use_lora") or params.get("autosplit_measure"))
+        and "backend" not in params and "capture" not in params and "capture_sens" not in params
+        and y.is_cuda and torch.version.hip is None and y.shape == (bsz, 3072)
+        and y.dtype == cfg.gate_tensor.dtype == torch.half
+        and cfg.gate_tensor.shape == (3072, 512) and cfg.gate_tensor.device == y.device
+        and y.is_contiguous() and cfg.gate_tensor.is_contiguous()
+        and torch.cuda.get_device_capability(y.device) == (8, 6)
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 # TODO: Optimize top_k groups (for DS3)
 def routing_ds3(bsz, cfg, y, params):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
@@ -217,7 +234,8 @@ def routing_ds3(bsz, cfg, y, params):
     from each group's two best biased scores, the topk_group best groups eligible, top-K over
     those, weights from the unbiased scores. Single rows project with the fixed-order fp32
     GEMV, which Nova can also use on short verification batches. Other row counts use
-    an fp32 matmul. Selection and weights run in one kernel
+    an fp32 matmul, optionally using half inputs with fp32 accumulation for bulk prefill.
+    Selection and weights run in one kernel
     (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params)
@@ -245,6 +263,14 @@ def routing_ds3(bsz, cfg, y, params):
         logits = g_tensor_cache.get(y.device, (16, E), torch.float, "nova_ds3_logits")[:bsz]
         ext.routing_gemv_f32(y.view(bsz, 3072), cfg.gate_tensor_t, logits)
         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+    elif _nova_prefill_gate and _use_nova_prefill_gate(bsz, cfg, y, params):
+        # Both operands are already half. Request FP32 accumulation and output
+        # directly, avoiding a full activation cast. The different reduction
+        # order can change near-ties, so this is a separate opt-in path.
+        logits = torch.empty((bsz, E), dtype = torch.float, device = y.device)
+        ext.hgemm(y, cfg.gate_tensor, logits)
+        selected_experts = torch.empty((bsz, cfg.num_experts_per_tok), dtype = torch.long, device = y.device)
+        routing_weights = torch.empty_like(selected_experts, dtype = torch.half)
     else:
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
