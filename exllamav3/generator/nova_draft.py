@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, per-request control of serial MTP depth for the regular Nova SM86 build."""
+"""Optional MTP depth control and prompt copying for Nova SM86."""
 from copy import deepcopy
 import os
 from pathlib import Path
@@ -27,6 +27,45 @@ def for_job(generator, job):
             or len(job.sequences) != 1 or job.embeddings or not enabled()):
         return None
     return AdaptiveDraft(generator.draft_calibrator)
+
+
+def prompt_copy(generator, job):
+    """Return (proposals, prompt offset) before MTP, never an unverified output.
+
+    Based on upstream #856. Only copy a full window *inside the prompt*.
+    A nearby edit can break the long match. Allow a short match only near
+    the position predicted by a recently accepted run on this same job.
+    """
+    width = generator.hybrid_draft_tokens
+    if (not job.is_prefill_done() or job.mtp_last_hidden is None
+            or len(job.sequences) != 1 or job.embeddings or job.sam is None
+            or job.filters or job.banned_strings or job.sampler.is_stateful
+            or job.new_tokens < width or job.max_new_tokens - job.new_tokens <= width
+            or generator.row_limited(width) != width):
+        return None
+    seq = job.sequences[0]
+    if len(seq.input_ids) < 2 * width:
+        return None
+    begin, end = job.suffix_match(seq.sequence_ids.torch())
+    if begin < 0 or end + width > len(seq.input_ids):
+        return None
+    matched = end - begin
+    if matched < width:
+        cursor = getattr(job, "_nova_copy_cursor", None)
+        if matched < 4 or cursor is None:
+            return None
+        last_count, next_pos = cursor
+        gap = job.new_tokens - last_count
+        if not 0 <= gap <= 64 or abs(end - next_pos - gap) > 8:
+            return None
+    return seq.input_ids.torch()[:, end:end + width].clone(), end
+
+
+def settle_copy(job, before, accepted_before, end):
+    """A verified prefix advances the cursor. Ignore rewinds and rejected windows."""
+    accepted = job.accepted_draft_tokens - accepted_before
+    emitted = job.new_tokens - before
+    job._nova_copy_cursor = (job.new_tokens, end + emitted) if accepted > 0 and emitted == accepted + 1 else None
 
 
 class AdaptiveDraft:

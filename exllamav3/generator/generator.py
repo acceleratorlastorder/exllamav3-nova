@@ -49,6 +49,7 @@ class Generator:
     _sparse_flag = False
     _decode_hot = False
     _nova_copy = False
+    _nova_predraft = False
 
     def __init__(
         self,
@@ -510,6 +511,12 @@ class Generator:
             _nemo_sparse and self.max_batch_size == 1
             and self.num_draft_tokens == 4 and self.hybrid_draft_tokens == 15
         )
+        self._nova_predraft = (
+            self._nova_copy and os.environ.get("EXL3_NOVA_PREDRAFT") == "1"
+            and not self.draft_recurrent and not draft_model.caps.get("block_draft")
+            and not draft_model.caps.get("draft_uses_target_cache")
+        )
+        self.nova_skipped_rounds = 0
         if _nemo_sparse:
             sparse_draft_head = _nemo_cap
         if sparse_draft_head and self.draft_model is not None and not model.loaded_tp:
@@ -720,6 +727,7 @@ class Generator:
         job.prepare_for_queue(self, self.job_serial)
         if self._nova_copy:
             job._nova_draft = nova_draft.for_job(self, job)
+            job._nova_copy_cursor = None
         self.job_serial += 1
         self.pending_jobs.append(job)
         if self.disk_page_cache is not None:
@@ -897,7 +905,10 @@ class Generator:
             limit = min(policy.cap, self.max_draft_tokens, max(1, remaining - 1))
         draft_window = self.row_limited(limit) if self.draft_model else 0
         round_start = None
-        if self.sparse_head is not None and draft_window > 0:
+        proposal = None
+        if self._nova_predraft and adaptive_job is not None and policy is None and draft_window:
+            proposal = nova_draft.prompt_copy(self, adaptive_job)
+        if proposal is None and self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
             # A handful of prompt identifiers is a poor substitute for the full
             # vocabulary. Use the original MTP head until the shortlist grows.
@@ -912,7 +923,15 @@ class Generator:
                 print("Nemo SM86 active | sparse MTP |", self.sparse_head.n_active, flush=True)
                 self._nemo_sh_used = True
             round_start = time.perf_counter()
-        if self.draft_model and draft_window > 0:
+        if proposal is not None:
+            draft_tokens, source_end = proposal
+            self._draft_conf_round = None
+            self.hybrid_rounds += 1
+            self.nova_skipped_rounds += 1
+            if self.nova_skipped_rounds == 1:
+                logger.info("Nova SM86: verifying a prompt match before the MTP pass")
+            set_moe_cpu_hot(self.model.config, text = True, draft = False)
+        elif self.draft_model and draft_window > 0:
             if self.solospec_draft:
                 draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
             elif self.dflash_draft:
@@ -946,10 +965,15 @@ class Generator:
             )
 
         measure = policy is not None and draft_tokens is not None and round_start is not None
-        if measure:
+        if measure or proposal is not None:
             before = adaptive_job.new_tokens
             accepted_before = adaptive_job.accepted_draft_tokens
-        self.iterate_gen(results, draft_tokens)
+        if proposal is not None:
+            self.iterate_gen(results, draft_tokens, nova_copy = True)
+            if self.active_jobs and self.active_jobs[0] is adaptive_job:
+                nova_draft.settle_copy(adaptive_job, before, accepted_before, source_end)
+        else:
+            self.iterate_gen(results, draft_tokens)
         if measure and self.active_jobs and self.active_jobs[0] is adaptive_job:
             accepted = adaptive_job.accepted_draft_tokens - accepted_before
             # Ignore rewinds, requeues and the final truncated pass.
@@ -1388,6 +1412,19 @@ class Generator:
         if not torch.equal(ids[:, :1], first.cpu()):
             return None
         return ids.clone()
+
+
+    def _nova_fill_copy(self, ids, blocks, positions, carry, hidden, count):
+        """Write positions K through K+count-1 from their preceding target states."""
+        assert 1 <= count <= ids.shape[1]
+        states = carry if count == 1 else torch.cat((carry, hidden[:, :count - 1]), dim = 1)
+        self.draft_model.prefill(ids[:, :count], {
+            "attn_mode": "flash_attn",
+            "block_table": blocks,
+            "cache": self.draft_cache,
+            "cache_seqlens": positions,
+            "target_hidden": states,
+        })
 
 
     def iterate_draftmodel_mtp_gen(self, results: list, window: int):
@@ -2030,7 +2067,7 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
-    def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+    def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None, *, nova_copy: bool = False):
         mtp_stepped = getattr(self, "_mtp_stepped", False)
         self._mtp_stepped = False
 
@@ -2593,7 +2630,15 @@ class Generator:
             # A zero draft window or a batch peer without a carry skips the MTP pass for the whole batch
             # (even when a hybrid suffix match still supplies proposals). Populate position K's K/V here
             # after _sync_verify_pass() has handed CPU MoE hot-polling to the draft worker.
-            if pre_mtp_hidden is not None:
+            if nova_copy:
+                # The skipped head never wrote K. Restore K and the accepted
+                # prefix in a single pass, starting with the previous carry.
+                # No rejected row can enter the private draft cache.
+                assert batch_size == 1 and pre_mtp_hidden is not None and pre_mtp_hidden[0] is not None
+                assert not rewound_jobs
+                self._nova_fill_copy(batch_ids, block_index, p_cache_seqlens,
+                                     pre_mtp_hidden[0], target_hidden, accepted_lengths[0])
+            elif pre_mtp_hidden is not None:
                 # At position zero use the same zero state as prompt prefill. A retry after a rewind
                 # also has no carry, but its input is unchanged and already has valid K/V.
                 rows = [i for i in range(len(pre_mtp_hidden)) if pre_mtp_hidden[i] is not None or not seq_kvp[i]]
@@ -2626,7 +2671,7 @@ class Generator:
 
                 # Position K was drafted from the last target state already. Replace accepted
                 # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
-                if accepted_length > 1:
+                if accepted_length > 1 and not nova_copy:
                     self.draft_model.prefill(
                         batch_ids[a_idx:b_idx, 1:accepted_length],
                         {
