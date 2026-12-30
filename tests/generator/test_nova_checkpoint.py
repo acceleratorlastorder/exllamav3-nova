@@ -13,6 +13,11 @@ from exllamav3.modules import gated_delta_net as gdn
 pytestmark = pytest.mark.nogpu
 
 
+@pytest.fixture(autouse = True)
+def default_checkpoint_mode(monkeypatch):
+    monkeypatch.delenv("EXL3_NOVA_EDIT_CHECKPOINT", raising = False)
+
+
 def example(monkeypatch, end = 32767):
     monkeypatch.setattr(gdn, "_gdn_sub_chunk", 4096)
     monkeypatch.setattr(nova_checkpoint, "_single_sm86", lambda layers: True)
@@ -35,7 +40,7 @@ def example(monkeypatch, end = 32767):
              draft_model = type("NemoChonkMTPModel", (), {})(),
              recurrent_cache = RecurrentCache(model))
     seq = NS(sequence_ids = range(end + 1), input_ids = range(end + 1), kv_position = 0,
-             allocated_pages = [NS(kv_position = PAGE_SIZE, phash = i) for i in range(128)])
+             allocated_pages = [NS(kv_position = PAGE_SIZE, phash = i) for i in range(end // PAGE_SIZE + 1)])
     job = NS(generator = gen, recurrent_state = PairedState(target), sequences = [seq],
              time_first_token = None, embeddings = [], last_recurrent_checkpoint_pos = None)
     return job, seq, layers
@@ -151,3 +156,113 @@ def test_inline_fallbacks(monkeypatch):
         assert inline_checkpoint(job, seq, start, end, cut) is None
     layers[(1, 0)] = object()
     assert eligible() is None
+
+
+@pytest.mark.parametrize("start", [0, 25088, 32768, 65536])
+def test_extra_checkpoint_following_actual_scan(monkeypatch, start):
+    monkeypatch.setenv("EXL3_NOVA_EDIT_CHECKPOINT", "1")
+    end = start + 25246
+    job, seq, layers = example(monkeypatch, end)
+    target = job.recurrent_state.target
+    seq.kv_position = target.position = start
+    target.cache.get_recurrent_layer = layers.__getitem__
+    snap = inline_checkpoint(job, seq, start, end, start + 25088)
+    assert snap.earlier.boundary == start + 24576
+    calls = []
+
+    def chunk(xs, params, conv, scan, slots, rows, *args):
+        calls.append(len(xs[0]))
+        last = xs[0, -1, 0].item()
+        scan[rows[0]].fill_(last)
+        conv[slots[0]].fill_(last)
+        return xs
+
+    params = dict(recurrent_states = [target], recurrent_slots = torch.tensor([1]),
+                  recurrent_slots_scan = torch.tensor([3]), _nova_checkpoint = snap)
+    x = torch.arange(start + 1, end + 1).float().view(1, -1, 1)
+    for (idx, _), layer in layers.items():
+        module = layer.module
+        module.layer_idx, module.device, module.num_k_heads = idx, torch.device("cpu"), 1
+        module._lora_epoch = gdn.lora_epoch.value
+        module.conv1d_weight = module.conv1d_weight_flat = torch.ones(4)
+        module.dt_bias_bc = module.out_dtype = None
+        module.bc_split = module.tp_reduce = False
+        module._forward_chunk = chunk
+        assert torch.equal(module.forward(x, params), x)
+        assert (layer.recurrent_state[3] == end).all()
+    assert calls == ([4096] * 6 + [512, 158]) * 2
+    seq.kv_position = target.position = end
+    assert not job.generator.recurrent_cache
+    snap.publish(job, seq)
+    assert job.last_recurrent_checkpoint_pos == start + 25088
+    for pos in [start + 24576, start + 25088]:
+        entry = job.generator.recurrent_cache[pos // PAGE_SIZE - 1]
+        assert entry["position"] == entry["target"]["position"] == pos
+        target.slot, target.parity, target.position = 0, 0, pos
+        target.unstash(entry["target"])
+        for layer in layers.values():
+            assert (layer.recurrent_state[0] == pos).all()
+            assert (layer.conv_state[0, :, :4] == pos).all()
+            assert (layer.recurrent_state[3] == end).all()
+
+
+@pytest.mark.parametrize("issue", ["missing_early", "missing_last", "short_early", "short_last"])
+def test_extra_pair_rejects_incomplete_state(monkeypatch, issue):
+    monkeypatch.setenv("EXL3_NOVA_EDIT_CHECKPOINT", "1")
+    job, seq, layers = example(monkeypatch)
+    snap = inline_checkpoint(job, seq, 0, 32767, 32512)
+    assert snap.earlier.boundary == 28672
+    for which, state in [("early", snap.earlier), ("last", snap)]:
+        for key, layer in layers.items():
+            if key != (0, 0) or issue != "missing_" + which:
+                state.capture(key, layer)
+        if issue == "short_" + which:
+            seq.allocated_pages[state.boundary // PAGE_SIZE - 1].kv_position -= 1
+    seq.kv_position = job.recurrent_state.target.position = 32767
+    with pytest.raises(RuntimeError):
+        snap.publish(job, seq)
+    assert not job.generator.recurrent_cache
+
+
+def test_extra_checkpoint_guards(monkeypatch):
+    job, seq, _ = example(monkeypatch)
+    def build():
+        return inline_checkpoint(job, seq, 0, 32767, 32512)
+    monkeypatch.delenv("EXL3_NOVA_EDIT_CHECKPOINT", raising = False)
+    assert build().earlier is None
+    monkeypatch.setenv("EXL3_NOVA_EDIT_CHECKPOINT", "1")
+    cache = job.generator.recurrent_cache
+    cache.max_size = 319
+    assert build().earlier is None
+    cache.max_size = 320
+    assert build().earlier is not None
+    cache.disk_tier = object()
+    assert build().earlier is None
+    cache.disk_tier = None
+    cache[999] = {"checkpoint_size": 160}
+    assert build().earlier is None
+    cache.max_size = 640
+    cache[111] = {"checkpoint_size": 160}
+    assert build().earlier is None
+    job, seq, _ = example(monkeypatch, 8193)
+    assert inline_checkpoint(job, seq, 0, 8193, 8192).earlier is None
+
+
+def test_resumed_prefill_retains_fallback(monkeypatch):
+    start, end = 25088, 39140
+    job, seq, _ = example(monkeypatch, end)
+    seq.kv_position = job.recurrent_state.target.position = start
+    def build():
+        return inline_checkpoint(job, seq, start, end, end // PAGE_SIZE * PAGE_SIZE)
+
+    assert build() is None
+    monkeypatch.setenv("EXL3_NOVA_EDIT_CHECKPOINT", "1")
+    assert build().earlier.boundary == start + 12288
+    job.generator.recurrent_cache.max_size = 319
+    assert build() is None
+    job.generator.recurrent_cache.max_size = 320
+    job.generator.recurrent_cache.disk_tier = object()
+    assert build() is None
+    job.generator.recurrent_cache.disk_tier = None
+    job.recurrent_state.target.last_history = 1
+    assert build() is None

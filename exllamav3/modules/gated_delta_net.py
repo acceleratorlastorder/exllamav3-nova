@@ -1606,8 +1606,8 @@ class GatedDeltaNet(Module):
             t0 = 0
             while t0 < seqlen:
                 t1 = min(t0 + sub_seq, seqlen)
-                if checkpoint is not None and t0 < checkpoint.boundary < t1:
-                    t1 = checkpoint.boundary
+                if checkpoint is not None and t0 < checkpoint.offset < t1:
+                    t1 = checkpoint.offset
                 xs = x[:, t0:t1]
                 if not xs.is_contiguous():
                     xs = xs.contiguous()
@@ -1620,8 +1620,11 @@ class GatedDeltaNet(Module):
                     out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
                 out[:, t0:t1].copy_(osub)
                 del osub
-                if checkpoint is not None and t1 == checkpoint.boundary:
-                    checkpoint.capture(layer_instance, rsl)
+                if checkpoint is not None:
+                    if t1 == checkpoint.offset:
+                        checkpoint.capture(layer_instance, rsl)
+                    elif checkpoint.earlier is not None and t1 == checkpoint.earlier.offset:
+                        checkpoint.earlier.capture(layer_instance, rsl)
                 t0 = t1
             x = out
         else:
