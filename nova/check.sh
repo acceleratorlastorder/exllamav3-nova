@@ -49,6 +49,9 @@ fi
 if [[ "${EXL3_NOVA_WORKERS:-0}" == 1 ]]; then
     "$python" nova/checks/check_workers.py
 fi
+if [[ "${EXL3_NOVA_PIPELINE:-0}" == 1 ]]; then
+    "$python" nova/checks/check_workers.py --pipeline
+fi
 if [[ "${EXL3_NOVA_GATE:-0}" == 1 ]]; then
     "$python" nova/checks/check_gate.py
 fi

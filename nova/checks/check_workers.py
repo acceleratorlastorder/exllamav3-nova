@@ -1,4 +1,4 @@
-"""Exercise AVX2 expert bands, including overlapping routes and wide down inputs."""
+"""Exercise AVX2 expert bands and optional overlap of expert projections."""
 import hashlib
 import json
 import os
@@ -50,15 +50,42 @@ def worker(group):
             assert out[1:-1].count_nonzero() == 0
         results.append(hashlib.sha256(out.numpy().tobytes()).hexdigest())
 
-    def exercise(tier="avx2_sk", bits=2, packed=True, sparse=False, activation=6, gated=False):
+    def exercise(tier="avx2_sk", bits=2, packed=True, sparse=False, activation=6, gated=False, up_bits=2):
         ext.exl3_moe_cpu_select_tier(tier)
-        up = weights(768, 4096, 2, packed)
+        up = weights(768, 4096, up_bits, packed)
         down = weights(4096, 768, bits, packed, sparse)
         gate = weights(768, 4096, 2, packed) if gated else ([], [], [])
         ub = [torch.ones(4096, dtype=torch.half) for _ in range(count)] if sparse else []
         db = [torch.randn(768, generator=gen).half() for _ in range(count)] if sparse else []
         handle = ext.exl3_moe_cpu_make_layer(*gate, *up, *down, [], ub, db, activation, 7.0, 0.0, int(packed))
         try:
+            if group == "unique":
+                # Distinct experts retain the split-K down projection. Vary
+                # the slice count and include four-expert jobs at each width.
+                for rows in (2, 3, 4, 5):
+                    for n in range(2, count + 1):
+                        sel = torch.full((rows, 10), -1, dtype=torch.int)
+                        for i in range(n):
+                            sel[i % rows, i // rows] = i
+                        check(handle, sel, 11)
+                return
+            if group == "fallback":
+                if tier != "avx2_sk" or not packed or gated or bits != 2 or up_bits != 2:
+                    check(handle, torch.arange(10, dtype=torch.int).repeat(4, 1), 11)
+                    return
+                for rows, top, nt in [(1, 10, 11), (6, 10, 11), (3, 9, 11), (4, 10, 1), (3, 10, 8)]:
+                    check(handle, torch.arange(top, dtype=torch.int).repeat(rows, 1), nt)
+                # One chunk and an empty job have nothing to overlap.
+                sel = torch.full((4, 10), -1, dtype=torch.int)
+                check(handle, sel, 11)
+                sel[:, 0] = 0
+                check(handle, sel, 11)
+                ext.exl3_moe_cpu_set_prof(True)
+                try:
+                    check(handle, torch.arange(10, dtype=torch.int).repeat(3, 1), 11)
+                finally:
+                    ext.exl3_moe_cpu_set_prof(False)
+                return
             if group == "controls":
                 # No case in this process should enter the specialized path.
                 for rows, top, nt in [(1, 10, 11), (6, 10, 11), (3, 9, 11), (4, 10, 1), (3, 10, 8)]:
@@ -86,15 +113,45 @@ def worker(group):
             ext.exl3_moe_cpu_free_layer(handle)
 
     exercise()
-    if group == "controls":
+    if group in ("controls", "fallback"):
         exercise(tier="avx2")
         exercise(bits=3)
         exercise(packed=False)
         exercise(gated=True, activation=0)
+        if group == "fallback":
+            exercise(up_bits=3)
     else:
         exercise(sparse=True)
         exercise(activation=2)
     print(json.dumps(results))
+
+
+def compare_pipeline():
+    # The cached opt-in and the two prerequisites require fresh processes.
+    for group, workers, avx, wide, pairs in (
+        ("unique", "1", "1", "1", "0"),
+        ("eligible", "1", "1", "1", "0"),
+        ("eligible", "1", "1", "0", "0"),
+        ("eligible", "1", "1", "1", "1"),
+        ("fallback", "1", "1", "1", "0"),
+        ("unique", "0", "1", "1", "0"),
+        ("unique", "1", "0", "1", "0"),
+    ):
+        samples = []
+        for enabled in ("0", "1"):
+            env = dict(os.environ, EXL3_NOVA_PIPELINE=enabled, EXL3_NOVA_WORKERS=workers,
+                       EXL3_NOVA_AVX2=avx, EXL3_NOVA_PAIRS=pairs, EXL3_MOE_CPU_WIDE=wide,
+                       EXL3_MOE_CPU_SMALL_WORKERS="0", EXL3_MOE_CPU_SWIZZLE="1")
+            result = subprocess.run([sys.executable, __file__, group], env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            assert result.returncode == 0, result.stderr
+            expected = enabled == workers == avx == "1" and group != "fallback"
+            assert result.stderr.count("pipelined expert projections") == int(expected), result.stderr
+            samples.append(json.loads(result.stdout.splitlines()[-1]))
+        assert len(samples[0]) == {"eligible": 288, "unique": 108, "fallback": 13}[group]
+        assert samples[0] == samples[1], (group, workers, avx, wide, pairs)
+        print(f"{group} workers={workers} AVX2={avx} wide={wide} pairs={pairs}  "
+              f"{len(samples[0])} bitwise pipeline comparisons passed")
 
 
 def compare():
@@ -118,5 +175,7 @@ def compare():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         compare()
+    elif sys.argv[1] == "--pipeline":
+        compare_pipeline()
     else:
         worker(sys.argv[1])

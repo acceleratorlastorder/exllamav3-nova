@@ -140,6 +140,21 @@ The scheduler requires the `avx2-splitk` tier on x86-64 Linux with 11 participat
 
 The standalone check compares 898 full outputs in fresh processes with the switch off and on, including wide activations and fallback cases. Setting `EXL3_NOVA_WORKERS=1` also includes this check in `bash nova/check.sh`. Unset `EXL3_NOVA_WORKERS` and restart the worker to restore the original scheduling while keeping the AVX2 kernel.
 
+## Optional overlap of CPU expert projections
+
+The [pipeline experiment](PIPELINE.md) lets a worker start a ready expert's down projection while other workers finish the last up blocks. It can also overlap work for distinct experts. The switch is off by default.
+
+Follow the [native build steps](#optional-avx2-expert-kernel-on-linux) with this revision. The check launches separate workers with the switch off and on. For a trial, start the worker in the same shell after exporting all three settings.
+
+```bash
+python3 nova/checks/check_workers.py --pipeline
+export EXL3_NOVA_AVX2=1
+export EXL3_NOVA_WORKERS=1
+export EXL3_NOVA_PIPELINE=1
+```
+
+The first eligible call logs `pipelined expert projections`. The check also runs in `bash nova/check.sh` when `EXL3_NOVA_PIPELINE=1`. Unset that flag and restart the worker to keep AVX2 and the 32-column bands with separate projection dispatches.
+
 ## Optional CUDA graphs for MTP drafting
 
 The [draft experiment](DRAFT.md) records the GPU work on either side of NemoChonk draft attention. The token embedding, attention, cache updates and sampling still run for each proposal. The switch is off by default. It changes how the process launches existing kernels. It leaves the model, draft policy and native build unchanged.

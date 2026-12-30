@@ -738,10 +738,9 @@ int decode_parts(int groups, int nw, bool split_ok)
     return best_p;
 }
 
-// A repeated expert can have up to eight GEMV rows including wide activations.
-// Split-K only reserves two rows of partials. Split the output instead, along
-// the existing 32-column AVX2 bands, without changing the dot products.
-bool nova_down_bands(const ForwardCtx& ctx, int top_k, int workers)
+// The two worker schedules share the same down projection requirements.
+// Overlapping projections also requires a matching up matrix in every chunk.
+bool nova_worker_job(const ForwardCtx& ctx, int top_k, int workers, bool pipeline)
 {
 #if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static const bool enabled = [] {
@@ -760,17 +759,18 @@ bool nova_down_bands(const ForwardCtx& ctx, int top_k, int workers)
         const Chunk& ch = ctx.chunks[j];
         const MoeCpuMatrix& mat = layer.downs[ch.expert];
         if (mat.k != 4096 || mat.n != 768 || mat.bits != 2 || mat.hb || !mat.swz) return false;
+        if (pipeline && !nova_avx2_matrix(layer.ups[ch.expert])) return false;
         repeated |= ch.m > 1;
     }
-    return repeated;
+    return pipeline || repeated;
 #else
     return false;
 #endif
 }
 
-void decode_phase(void* vctx, int worker, int num_workers)
+template<bool Pipeline>
+void decode_stage(ForwardCtx& c, int worker, int num_workers, int phase)
 {
-    ForwardCtx& c = *static_cast<ForwardCtx*>(vctx);
     const MoeCpuLayer& L = *c.layer;
     const int H = L.hidden_size;
     const int I = L.interm_size;
@@ -781,9 +781,9 @@ void decode_phase(void* vctx, int worker, int num_workers)
     // cursor. Then it takes what is left of the others' ranges through theirs: the slowest
     // worker of a phase is a different one every job (memory-side stragglers), which no static
     // split can balance. A unit's result does not depend on who computes it
-    const int P = c.parts[c.phase];
-    const int total = c.units[c.phase];
-    PaddedCounter* cur = c.cursor + c.phase * num_workers;
+    const int P = c.parts[phase];
+    const int total = c.units[phase];
+    PaddedCounter* cur = c.cursor + phase * num_workers;
     auto end_of = [&](int w) { return static_cast<int>(static_cast<int64_t>(total) * (w + 1) / num_workers); };
     auto claim = [&](int w)
     {
@@ -799,7 +799,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
             for (int u; (u = claim((worker + k) % num_workers)) >= 0;) unit(u);
     };
 
-    if (c.phase == 0)
+    if (phase == 0)
     {
         // Gate and up groups of a block are adjacent, so a worker usually completes both and
         // finishes the block itself
@@ -833,7 +833,14 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 active_tier_desc().finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
             }
             fold_rows(tout, p, ch.m, I, b * 128, b * 128 + 128);
-            if (c.blk_done[j * nb + b].fetch_add(1, std::memory_order_acq_rel) == gu - 1)
+            if constexpr (Pipeline)
+            {
+                // Ungated jobs have one producer per block. Reuse the first
+                // block counter of each chunk to publish its transformed input.
+                decode_gu_block(c, j, b * 128);
+                c.blk_done[j * nb].fetch_add(1, std::memory_order_release);
+            }
+            else if (c.blk_done[j * nb + b].fetch_add(1, std::memory_order_acq_rel) == gu - 1)
                 decode_gu_block(c, j, b * 128);
         });
     }
@@ -851,6 +858,14 @@ void decode_phase(void* vctx, int worker, int num_workers)
             const MoeCpuMatrix& mat = L.downs[ch.expert];
             if (prep_j != j)
             {
+                if constexpr (Pipeline)
+                {
+                    // All increments form a release sequence. The acquire of
+                    // the final count covers every block read by quantization.
+                    const int blocks = I / 128;
+                    while (c.blk_done[j * blocks].load(std::memory_order_acquire) < blocks)
+                        cpu_pause();
+                }
                 s.pd.tin = c.prep_d[j].tin;
                 int slot = 0;
                 for (int r = 0; r < ch.m; ++r)
@@ -886,6 +901,21 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 decode_out_block(c, b * 128, false);
         });
     }
+}
+
+void decode_phase(void* vctx, int worker, int num_workers)
+{
+    auto& c = *static_cast<ForwardCtx*>(vctx);
+    decode_stage<false>(c, worker, num_workers, c.phase);
+}
+
+void nova_pipeline(void* vctx, int worker, int num_workers)
+{
+    auto& c = *static_cast<ForwardCtx*>(vctx);
+    // Completing the first work-stealing sweep means every up unit has
+    // been claimed. No worker waiting for a chunk can own unfinished up work.
+    decode_stage<true>(c, worker, num_workers, 0);
+    decode_stage<true>(c, worker, num_workers, 1);
 }
 
 struct StageCtx
@@ -1307,7 +1337,9 @@ void forward_layer_raw(
         ctx.parts[1] = decode_parts(static_cast<int>(num_grp_d), nw, ok_d);
         ctx.units[0] = static_cast<int>(num_grp_gu) * ctx.parts[0];
         ctx.units[1] = static_cast<int>(num_grp_d) * ctx.parts[1];
-        if (!ok_d && nova_down_bands(ctx, top_k, nw))
+        // Repeated experts may exceed the two rows reserved for split-K.
+        // Give each worker a 32-column band of the down projection instead.
+        if (!ok_d && nova_worker_job(ctx, top_k, nw, false))
         {
             static const int logged = std::fprintf(stderr, " -- Nova AVX2 active | 32-column expert bands\n");
             (void) logged;
@@ -1330,6 +1362,20 @@ void forward_layer_raw(
                 ar.cursors[ph * nw + w].v.store(
                     static_cast<int>(static_cast<int64_t>(ctx.units[ph]) * w / nw), std::memory_order_relaxed);
         ctx.cursor = ar.cursors.get();
+
+        // Up and down share the split-K partial buffer. Only overlap them
+        // when up never uses it. Keep separate dispatches for phase timing.
+        static const bool pipeline = [] {
+            const char* flag = std::getenv("EXL3_NOVA_PIPELINE");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (pipeline && !prof && nc > 1 && ctx.parts[0] == 1 && nova_worker_job(ctx, top_k, nw, true))
+        {
+            static const int logged = std::fprintf(stderr, " -- Nova AVX2 active | pipelined expert projections\n");
+            (void) logged;
+            g_pool.run(nova_pipeline, &ctx, n_run);
+            return;
+        }
     }
 
     const int num_phases = decode ? 2 : (rows == 1 ? 5 : 6);
