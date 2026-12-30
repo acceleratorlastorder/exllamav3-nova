@@ -55,6 +55,8 @@ def inline_checkpoint(job, seq, start, end, boundary):
     if not _single_sm86(layers):
         return None
     checkpoint = InlineCheckpoint(state, layers, boundary, end)
+    if short and os.environ.get("EXL3_NOVA_DEFER_CHECKPOINT") == "1":
+        checkpoint.transfer = _staging_area(state.checkpoint_size)
     # An edit before the last full page makes its state unusable. Preserve one
     # earlier state at an existing scan boundary, without splitting any work.
     if edits and not short:
@@ -71,6 +73,66 @@ def inline_checkpoint(job, seq, start, end, boundary):
     return checkpoint
 
 
+def _staging_area(size):
+    # One temporary CPU allocation per pass, independent of the host cache
+    # capacity. The pinned allocator can reuse it after the checkpoint.
+    if not 0 < size <= 32 * 1024**2:
+        return None
+    try:
+        buf = torch.empty(size, dtype = torch.uint8, device = "cpu", pin_memory = True)
+    except (RuntimeError, MemoryError):
+        return None
+    return _Transfer(buf)
+
+
+class _Transfer:
+    def __init__(self, buf):
+        self.buf = buf
+        self.offset = 0
+        self.events = {}
+
+    def _copy(self, src):
+        start = self.offset
+        self.offset += src.nbytes
+        dst = self.buf[start:self.offset].view(src.dtype).view(src.shape)
+        # The convolution ring has extra columns for speculative history.
+        # Pack it on the device so the transfer itself is contiguous.
+        return dst.copy_(src.contiguous(), non_blocking = True)
+
+    def enqueue(self, scan, conv):
+        # Both reads precede the live tail on its own CUDA stream. Record
+        # only the latest completion point per stream, before unrelated work.
+        stream = torch.cuda.current_stream(scan.device)
+        event = self.events.get(stream)
+        if event is None:
+            self.events[stream] = event = torch.cuda.Event()
+        pair = self._copy(scan), self._copy(conv)
+        event.record(stream)
+        return pair
+
+    def finish(self, saved):
+        from ..cache.recurrent import host_copy
+        for event in self.events.values():
+            event.synchronize()
+        # A cached page must own its buffers. Never put a view of the
+        # temporary pinned storage into the reusable host pool or disk tier.
+        return {k: (host_copy(s), host_copy(c)) for k, (s, c) in saved.items()}
+
+
+class ScanSnapshot:
+    """The four convolution inputs and FP32 scan state at an interior page."""
+    def __init__(self, offset):
+        self.offset = offset
+        self.conv = None
+        self.scan = None
+
+    def save_conv(self, projections):
+        # The live ring already holds the end of the whole pass.
+        # Recover the four original inputs just before the boundary.
+        history = torch.cat([p[0, self.offset - 4:self.offset] for p in projections], dim = -1)
+        self.conv = history.t().to(torch.bfloat16, memory_format = torch.contiguous_format)
+
+
 class InlineCheckpoint:
     """Capture only the prefix. Publish after target, MTP and page hashes are complete."""
     def __init__(self, state, layers, boundary, end):
@@ -82,13 +144,25 @@ class InlineCheckpoint:
         self.end = end
         self.saved = {}
         self.earlier = None
+        self.transfer = None
 
-    def capture(self, key, layer):
+    def capture(self, key, layer, snapshot = None):
         if self.layers[key] is not layer or key in self.saved:
             raise RuntimeError("Unexpected recurrent layer at Nova prefill boundary")
-        # The tail mutates the live scan row and convolution ring in place.
-        # Use the regular blocking host copy before either can be overwritten.
-        self.saved[key] = layer.stash(self.target.slot, self.boundary, self.target.parity)
+        slot = self.target.slot
+        if snapshot is not None:
+            if (self.transfer is None or snapshot.offset != self.offset
+                    or snapshot.scan is None or snapshot.conv is None):
+                raise RuntimeError("Incomplete Nova scan snapshot")
+            self.saved[key] = self.transfer.enqueue(snapshot.scan.unsqueeze(0), snapshot.conv)
+        elif self.transfer is None:
+            self.saved[key] = layer.stash(slot, self.boundary, self.target.parity)
+        else:
+            row = 2 * slot + self.target.parity
+            self.saved[key] = self.transfer.enqueue(
+                layer.recurrent_state[row:row + 1],
+                layer.conv_state[slot, :, :layer.module.conv_kernel_size],
+            )
 
     def publish(self, job, seq):
         if (self.saved.keys() != self.layers.keys() or seq.kv_position != self.end
@@ -97,6 +171,9 @@ class InlineCheckpoint:
         page = seq.allocated_pages[self.boundary // PAGE_SIZE - 1]
         if page.kv_position != PAGE_SIZE:
             raise RuntimeError("Incomplete Nova checkpoint page")
+        if self.transfer is not None:
+            self.saved = self.transfer.finish(self.saved)
+            self.transfer = None
         if self.earlier is not None:
             # Both stashes and the final page must be complete before writing
             # either one. Publish the final page last so it stays most recent.

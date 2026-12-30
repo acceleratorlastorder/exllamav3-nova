@@ -57,7 +57,7 @@ def unpack(raw):
     return q,k,v
 
 _compact_seen = False
-def compact(q,k,v,g,beta,state,save_state,step=2048,bk=64):
+def compact(q,k,v,g,beta,state,save_state,step=2048,bk=64,snapshot=None):
     n=q.shape[1]
     out=torch.empty((1,n,24,64),dtype=q.dtype,device=q.device)
     for i in range(0,n,step):
@@ -71,8 +71,17 @@ def compact(q,k,v,g,beta,state,save_state,step=2048,bk=64):
             ks=l2norm_fwd(k[:,part],return_rstd=False)[0]
         gs=chunk_local_cumsum(g[:,part].contiguous(),chunk_size=64,scale=RCP_LN2)
         w,u,_=chunk_gated_delta_rule_fwd_intra(k=ks,v=v[:,part],g=gs,beta=beta[:,part].contiguous(),chunk_size=64)
+        # A 256-token page ends on a 64-update tile boundary. Save the
+        # unrounded scan row there, or reuse the existing end-of-step state.
+        tile=0
+        if snapshot is not None and i < snapshot.offset < end:
+            tile=(snapshot.offset-i)*3//64
+            snapshot.scan=torch.empty((1,24,128,64),dtype=torch.float32,device=q.device)
         h,vn,state=chunk_gated_delta_rule_fwd_h(k=ks,w=w,u=u,g=gs,
-            initial_state=state,output_final_state=save_state or end<n,chunk_size=64)
+            initial_state=state,output_final_state=save_state or end<n,chunk_size=64,
+            snapshot=snapshot.scan if tile else None,snapshot_tile=tile)
+        if snapshot is not None and snapshot.offset==end:
+            snapshot.scan=state
         t=(end-i)*3
         with torch.cuda.device(q.device):
             _compact_o[(triton.cdiv(t,64),24)](qs,ks,vn,h,gs,out[:,i:end],t,

@@ -1601,6 +1601,23 @@ class GatedDeltaNet(Module):
                 )
                 recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
                 slots_scan = recurrent_slots
+            # With a single short block, let the scan kernel save the
+            # prefix. If the projection layout fails its guard, no ring or
+            # scan state has changed and the usual page split still applies.
+            if (checkpoint is not None and checkpoint.transfer is not None
+                    and seqlen <= sub_seq and bsz == 1 and save_state and not self.tp_reduce
+                    and _nova_conv and _proj_dtype == torch.half and recurrent_state.dtype == torch.float32
+                    and self.q_proj is not None and self.qkvz_proj is None
+                    and self.conv_kernel_size == 4 and not (use_lora and self._lora_qkvz)):
+                from ..generator.nova_checkpoint import ScanSnapshot
+                snapshot = ScanSnapshot(checkpoint.offset)
+                full = self._forward_chunk(
+                    x.contiguous(), params, conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    True, False, False, None, stage, snapshot,
+                )
+                if full is not None:
+                    checkpoint.capture(layer_instance, rsl, snapshot)
+                    return to2(full, out_dtype, self.out_dtype)
             out = None
             # Only the recurrent layers need a stop at the last complete page.
             # Keep attention, experts and the draft model on a single pass.
@@ -1656,7 +1673,8 @@ class GatedDeltaNet(Module):
         scan_history: bool,
         spec_step,
         stage,
-    ) -> torch.Tensor:
+        snapshot = None,
+    ) -> torch.Tensor | None:
         bsz, seqlen, _ = x.shape
         conv_token_major = False
         qkv_tuple = None
@@ -1709,7 +1727,12 @@ class GatedDeltaNet(Module):
                     and not (self.kda or save_history or scan_history or spec_step)
                     and self.conv1d_bias is None):
                 from .nova_conv import try_conv
-                qkv_tuple = try_conv(projections, self.conv1d_weight_flat, conv_state, recurrent_slots)
+                cut = snapshot.offset if snapshot is not None else None
+                qkv_tuple = try_conv(projections, self.conv1d_weight_flat, conv_state, recurrent_slots, cut)
+            if snapshot is not None:
+                if qkv_tuple is None:
+                    return None
+                snapshot.save_conv(projections)
             qkv = torch.cat(projections, dim = -1) if qkv_tuple is None else None
             del projections
             z = self.z_proj.forward(x, params).view(bsz, seqlen, H, self.v_head_dim)
@@ -1883,6 +1906,7 @@ class GatedDeltaNet(Module):
             channelwise_g = self.kda,
             qkv_tuple = qkv_tuple,
             compact_gdp = compact_gdp,
+            snapshot = snapshot,
         )
         del mixed_qkv, qkv_tuple, beta, g
         if self.num_householder > 1 and not compact_gdp:

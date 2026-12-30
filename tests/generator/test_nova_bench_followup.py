@@ -1,4 +1,5 @@
 """Check benchmark matching, cache expectations and answer grading without a server."""
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import pytest
@@ -60,3 +61,25 @@ def test_truncated_timing_probe_is_ungraded(monkeypatch):
     row = bench.send(None, None, None, [], "salt", bench_edit.MARKER, "text", None,
                      25000, False, "timing", limit=8)
     assert row["correct"] is None
+
+
+@pytest.mark.parametrize("answer,tokens,correct", [
+    ("exact", 256, True), ("exact", 255, False), ("", 256, False), ("Exact", 256, False),
+])
+def test_copy_check_requires_full_verbatim_output(monkeypatch, answer, tokens, correct):
+    monkeypatch.setattr(bench, "copy_prompts", lambda *args: [(3, "prompt", 700, "exact suffix")])
+    requests = []
+
+    def post(url, json, **kwargs):
+        requests.append(json)
+        seed = len(requests) == 1
+        usage = dict(prompt_tokens=bench.PREFIX + (32 if seed else 700), completion_tokens=tokens,
+                     prompt_tokens_details=dict(cached_tokens=0 if seed else bench.PREFIX))
+        result = dict(usage=usage, choices=[dict(text=answer)])
+        return nullcontext(NS(status_code=200, json=lambda: result))
+
+    rows = list(bench.copies(NS(post=post), "url", "model", None, bench_edit.MARKER, "seed"))
+    assert rows[0]["correct"] is correct
+    assert rows[0]["cached"] == rows[0]["expected_cached"] == bench.PREFIX
+    assert requests[0]["cache_salt"] == requests[1]["cache_salt"]
+    assert [r["max_tokens"] for r in requests] == [2, 256]

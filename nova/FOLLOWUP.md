@@ -11,7 +11,7 @@ export EXL3_NOVA_INLINE_CHECKPOINT=1
 export EXL3_NOVA_SHORT_CHECKPOINT=1
 ```
 
-The short option defaults to off. Unset it and restart the worker to restore the previous behavior. The [edit option](EDIT_CHECKPOINT.md) is independent. Short turns save one state even when both options are enabled.
+The short option defaults to off. Unset it and restart the worker to restore the previous behavior. The [edit option](EDIT_CHECKPOINT.md) is independent. Short turns save one state even when both options are enabled. The optional [scan checkpoint](SCAN_CHECKPOINT.md) also shares the recurrent projections and delays the host wait. It can change rounding.
 
 ## When it runs
 
@@ -48,3 +48,5 @@ python -m nova.bench_followup --url "$BASE_URL" --model "$MODEL" --tokenizer "$T
 The benchmark primes a 24,576-token prefix and measures 26 sizes in shuffled then reversed order, with a different ticket each time. Timing probes stop after eight output tokens and have no answer score. Six additional ticket lookups and their repeats require the exact parcel ID. Three four-request conversations switch the selected customer immediately before, at or after a checkpoint. Only the final answer counts. The benchmark fails on a wrong answer or a different reuse count.
 
 Match rows by sequence, rendered prompt hash and cached tokens. Compare `first_ms` on the 52 timing rows. It includes the first reasoning fragment if the model emits one. The remaining rows test correctness and reuse. They are excluded from the latency average.
+
+Add `--copy` to prime a separate archive and check ten 256-token continuations with the same [seeded copy tasks](bench_copy.py). The prompt includes the beginning of the answer. A response passes if it emits all 256 tokens and matches the reference continuation exactly, including whitespace.

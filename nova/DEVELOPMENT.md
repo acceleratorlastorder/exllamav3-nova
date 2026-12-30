@@ -16,6 +16,7 @@ The [DSA indexer trial](DSA.md) measures shared key reads during verification an
 | [#856](https://github.com/turboderp-org/exllamav3/pull/856) · `b625db04` | Send a prompt match to the target verifier before calling the MTP head. Repair the skipped cache position and accepted prefix in one pass. | `EXL3_NOVA_PREDRAFT=1` to enable |
 | [Nova edit checkpoint](EDIT_CHECKPOINT.md) | Save an earlier recurrent state at a scan boundary in the final prefill chunk. | Requires `EXL3_NOVA_INLINE_CHECKPOINT=1` and `EXL3_NOVA_EDIT_CHECKPOINT=1` |
 | [Nova short follow-ups](FOLLOWUP.md) | Run attention, experts and MTP once when a short follow-up ends in a partial page. | Requires `EXL3_NOVA_INLINE_CHECKPOINT=1` and `EXL3_NOVA_SHORT_CHECKPOINT=1` |
+| [Nova scan checkpoint](SCAN_CHECKPOINT.md) | Stage the prefix in pinned RAM and save its FP32 state inside the SM86 scan. | Add `EXL3_NOVA_DEFER_CHECKPOINT=1` to the short follow-up setup |
 | [#551](https://github.com/turboderp-org/exllamav3/pull/551) · `0865d9ea` | Group GDN checkpoint transfers, cap pinned host storage per process and wait for each contributing stream before publishing a checkpoint. | `EXL3_NOVA_STASH_MB=512` for a 512 MiB budget |
 | [Nova prompt vocabulary](SHORT_VOCAB.md) | Refresh before the first MTP proposal when the head is ready or the prompt supplies enough observations on its own. | `EXL3_NOVA_PROMPT_VOCAB=1` to enable |
 | [Nova DSA verification](DSA.md) | Reuse each key tile across two to five queries in a single-sequence verification step. | `EXL3_NOVA_DSA_VERIFY=1` to enable |

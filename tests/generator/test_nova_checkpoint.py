@@ -17,6 +17,7 @@ pytestmark = pytest.mark.nogpu
 def default_checkpoint_mode(monkeypatch):
     monkeypatch.delenv("EXL3_NOVA_EDIT_CHECKPOINT", raising = False)
     monkeypatch.delenv("EXL3_NOVA_SHORT_CHECKPOINT", raising = False)
+    monkeypatch.delenv("EXL3_NOVA_DEFER_CHECKPOINT", raising = False)
 
 
 def example(monkeypatch, end = 32767):
@@ -90,6 +91,67 @@ def test_incomplete_capture_is_never_published(monkeypatch):
     with pytest.raises(RuntimeError):
         snap.publish(job, seq)
     assert not job.generator.recurrent_cache
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_deferred_copy_is_private_until_every_stream_finishes(monkeypatch, fail):
+    start, end = 25088, 25088 + 670
+    job, seq, layers = example(monkeypatch, end)
+    job.cached_pages = start // PAGE_SIZE
+    seq.kv_position = job.recurrent_state.target.position = start
+    monkeypatch.setenv("EXL3_NOVA_SHORT_CHECKPOINT", "1")
+    buf = torch.empty(160, dtype = torch.uint8)
+    monkeypatch.setattr(nova_checkpoint, "_staging_area", lambda size: nova_checkpoint._Transfer(buf))
+    assert inline_checkpoint(job, seq, start, end, start + 512).transfer is None
+    monkeypatch.setenv("EXL3_NOVA_DEFER_CHECKPOINT", "1")
+    snapshot = inline_checkpoint(job, seq, start, end, start + 512)
+    streams = iter([11, 22])
+    done = set()
+
+    class Event:
+        def record(self, stream):
+            self.stream = stream
+
+        def synchronize(self):
+            assert not job.generator.recurrent_cache
+            if fail and self.stream == 22:
+                raise RuntimeError("Incomplete transfer")
+            done.add(self.stream)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: next(streams))
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    for key, layer in layers.items():
+        snapshot.capture(key, layer)
+        layer.recurrent_state.fill_(-1)
+        layer.conv_state.fill_(-1)
+    assert not done and not job.generator.recurrent_cache
+    assert snapshot.transfer.offset == buf.numel()
+    seq.kv_position = job.recurrent_state.target.position = end
+    if fail:
+        with pytest.raises(RuntimeError, match="Incomplete transfer"):
+            snapshot.publish(job, seq)
+        assert not job.generator.recurrent_cache
+        return
+    snapshot.publish(job, seq)
+    assert done == {11, 22} and snapshot.transfer is None
+    buf.zero_()
+    saved = job.generator.recurrent_cache[snapshot.boundary // PAGE_SIZE - 1]["target"]
+    for i in range(2):
+        scan, ring = saved[i, 0]
+        assert torch.equal(scan, torch.arange(12, 16).view(1, 4).float() + i)
+        assert torch.equal(ring, torch.arange(24, 48).view(4, 6)[:, :4].float() + i)
+
+
+def test_deferred_copy_allocation_fallback(monkeypatch):
+    def unavailable(*args, **kwargs):
+        assert kwargs["pin_memory"]
+        raise MemoryError
+
+    monkeypatch.setattr(torch, "empty", unavailable)
+    assert nova_checkpoint._staging_area(160) is None
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: pytest.fail("unexpected allocation"))
+    assert nova_checkpoint._staging_area(0) is None
+    assert nova_checkpoint._staging_area(32 * 1024**2 + 1) is None
 
 
 @pytest.mark.parametrize("start,rows", [

@@ -1,5 +1,6 @@
 """Measure first output and check cache boundaries on short NemoChonk follow-ups."""
 import argparse
+from hashlib import sha256
 import json
 from random import Random
 from uuid import uuid4
@@ -8,6 +9,7 @@ import requests
 from tokenizers import Tokenizer
 
 from nova.bench import fit_prompt, loopback
+from nova.bench_copy import LIMIT, MARKER, prompt_and_suffix
 from nova.bench_edit import pair, render, send
 
 
@@ -61,7 +63,48 @@ def edits(client, url, model, tokenizer, template):
             yield dict(row, position=position, expected_cached=hit)
 
 
-def run(client, url, model, tokenizer):
+def copy_prompts(tokenizer, template, base):
+    """Place the seeded continuations after a reusable archive and a different packing list."""
+    intro = template.split(MARKER)[0]
+    fill = "".join(f"Packing line {j} area {j%23} bin {j*7}.\n" for j in range(500))
+    for i in range(10):
+        prompt, suffix = prompt_and_suffix(template, i)
+        start = intro + base + f"\nShipment {i} contains only packing information.\n"
+        end = "\nEnd inventory. The next text is the only document to copy.\n" + prompt[len(intro):]
+        size = max(len(tokenizer.encode(start + end).ids) - PREFIX + 55, 1050 + i * 208)
+        if (size - 1) % 256 <= 32:
+            size += 55
+        if size > 4096:
+            raise ValueError("Template exceeds the supported short follow-up size")
+        yield i, fit_prompt(tokenizer, MARKER, PREFIX + size, start, fill, end), size, suffix
+
+
+def copies(client, url, model, tokenizer, template, base):
+    salt = uuid4().hex
+
+    def complete(text, limit):
+        body = dict(model=model, prompt=text, temperature=0, max_tokens=limit, stream=False, cache_salt=salt)
+        with client.post(url + "/completions", json=body, timeout=(5, 180), allow_redirects=False) as r:
+            if r.status_code != 200:
+                raise RuntimeError(f"Completion HTTP status {r.status_code}")
+            return r.json()
+
+    cases = list(copy_prompts(tokenizer, template, base))
+    seed = complete(template.replace(MARKER, base), 2)["usage"]
+    if seed["prompt_tokens_details"]["cached_tokens"]:
+        raise RuntimeError("The copy test must start with an empty cache for its salt")
+    for i, prompt, size, suffix in cases:
+        reply = complete(prompt, LIMIT)
+        usage, answer = reply["usage"], reply["choices"][0]["text"]
+        if usage["prompt_tokens"] != PREFIX + size:
+            raise RuntimeError("Unexpected length for the rendered copy prompt")
+        yield dict(case=f"copy_{i}", n=usage["prompt_tokens"], expected_cached=PREFIX,
+                   cached=usage["prompt_tokens_details"]["cached_tokens"], out=usage["completion_tokens"],
+                   correct=bool(answer) and usage["completion_tokens"] == LIMIT and suffix.startswith(answer),
+                   prompt_hash=sha256(prompt.encode()).hexdigest(), output_hash=sha256(answer.encode()).hexdigest())
+
+
+def run(client, url, model, tokenizer, with_copy=False):
     template = render(client, url, model, [])
     cases = list(prompts(tokenizer, template))
     salt = uuid4().hex
@@ -70,6 +113,8 @@ def run(client, url, model, tokenizer):
                    label == "prime", label, limit=8 if expected is None else 768)
         yield dict(row, expected_cached=hit)
     yield from edits(client, url, model, tokenizer, template)
+    if with_copy:
+        yield from copies(client, url, model, tokenizer, template, cases[0][2])
 
 
 def main():
@@ -77,12 +122,13 @@ def main():
     parser.add_argument("--url", type=loopback, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--tokenizer", required=True)
+    parser.add_argument("--copy", action="store_true", help="Also check ten exact 256-token continuations")
     args = parser.parse_args()
     tokenizer = Tokenizer.from_file(args.tokenizer)
     passed = True
     with requests.Session() as client:
         client.trust_env = False
-        for row in run(client, args.url, args.model, tokenizer):
+        for row in run(client, args.url, args.model, tokenizer, args.copy):
             print(json.dumps(row), flush=True)
             passed &= row["cached"] == row["expected_cached"] and row["correct"] is not False
     if not passed:

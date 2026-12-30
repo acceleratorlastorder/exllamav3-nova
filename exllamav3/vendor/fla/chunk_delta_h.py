@@ -62,7 +62,7 @@ def _rocm_configs(dev):
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'snapshot_tile'])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -73,6 +73,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     h,
     h0,
     ht,
+    snapshot,
+    snapshot_tile,
     cu_seqlens,
     chunk_offsets,
     T,
@@ -178,6 +180,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # main recurrence
     for i_t in range(NT):
+        # Nova: h is rounded for the output matmul. A reusable prefix needs
+        # the unrounded FP32 recurrence before the first tile of the tail.
+        if snapshot is not None:
+            tl.static_assert(K == 128)
+            tl.static_assert(not STATE_V_FIRST)
+            if i_t == snapshot_tile:
+                dst = snapshot + i_nh * K*V
+                tl.store(dst + o_k1[:, None] * V + o_v[None, :], b_h1, mask=m_v[None, :])
+                tl.store(dst + o_k2[:, None] * V + o_v[None, :], b_h2, mask=m_v[None, :])
         i_t_int64 = i_t.to(tl.int64)
         o_t = i_t * BT + tl.arange(0, BT)
         m_t = o_t < T
@@ -368,9 +379,18 @@ def chunk_gated_delta_rule_fwd_h(
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    snapshot: torch.Tensor | None = None,
+    snapshot_tile: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
     BT = chunk_size
+    if snapshot is not None and (
+        cu_seqlens is not None or state_v_first or (B, H, HV, K, V, BT) != (1, 24, 24, 128, 64, 64)
+        or snapshot.shape != (B, HV, K, V) or not snapshot.is_contiguous()
+        or snapshot.device != k.device or snapshot.dtype != torch.float32
+        or not 0 < snapshot_tile * BT < T
+    ):
+        raise ValueError("Invalid recurrent snapshot shape or tile")
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
@@ -400,6 +420,8 @@ def chunk_gated_delta_rule_fwd_h(
         h=h,
         h0=initial_state,
         ht=final_state,
+        snapshot=snapshot,
+        snapshot_tile=snapshot_tile,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         T=T,
