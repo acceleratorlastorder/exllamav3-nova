@@ -58,7 +58,7 @@ def fit_prompt(tokenizer, template, count, start, fill, end, attempts=6):
     raise ValueError(f"Could not build an exact {count}-token prompt with this template")
 
 
-def stream_usage(client, url, payload, count, fresh, on_text=None):
+def stream_usage(client, url, payload, count, fresh, on_text=None, on_content=None):
     t0 = perf_counter()
     first = usage = None
     with client.post(url + "/chat/completions", stream=True, json=payload,
@@ -83,6 +83,8 @@ def stream_usage(client, url, payload, count, fresh, on_text=None):
                             first = (perf_counter() - t0) * 1000
                         if on_text is not None:
                             on_text(delta[key])
+                        if key == "content" and on_content is not None:
+                            on_content(delta[key])
         else:
             raise RuntimeError("Incomplete stream")
     if first is None or not usage or usage["prompt_tokens"] != count:

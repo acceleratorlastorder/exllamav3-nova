@@ -1,5 +1,7 @@
-"""Save a full-page prefix inside the last NemoChonk prefill pass."""
+"""Save reusable page prefixes inside the final NemoChonk prefill pass."""
 from __future__ import annotations
+
+import os
 
 import torch
 
@@ -14,9 +16,11 @@ def _single_sm86(layers):
 
 
 def inline_checkpoint(job, seq, start, end, boundary):
-    """Keep the ordinary two-pass path for all but a fresh, single text chunk."""
+    """Plan checkpoints for the final chunk, including resumed prompts in edit mode."""
     gen = job.generator
-    if (start != 0 or not 8192 <= end <= 32768 or end != len(seq.sequence_ids) - 1
+    edits = os.environ.get("EXL3_NOVA_EDIT_CHECKPOINT") == "1"
+    if ((start and not edits) or start < 0 or start % PAGE_SIZE
+            or not 8192 <= end - start <= 32768 or end != len(seq.sequence_ids) - 1
             or not 0 < end - boundary < PAGE_SIZE or boundary % PAGE_SIZE
             or len(seq.input_ids) != end + 1 or len(job.sequences) != 1
             or job.time_first_token is not None or job.embeddings
@@ -39,7 +43,21 @@ def inline_checkpoint(job, seq, start, end, boundary):
         return None
     if not _single_sm86(layers):
         return None
-    return InlineCheckpoint(state, layers, boundary, end)
+    checkpoint = InlineCheckpoint(state, layers, boundary, end)
+    # An edit before the last full page makes its state unusable. Preserve one
+    # earlier state at an existing scan boundary, without splitting any work.
+    if edits:
+        offset = (boundary - start - 1) // _gdn_sub_chunk * _gdn_sub_chunk
+        earlier = start + offset
+        cache = gen.recurrent_cache
+        if (offset >= 8192 and cache.disk_tier is None
+                and cache.update_total_size() + 2 * state.checkpoint_size <= cache.max_size
+                and not cache.has(seq.allocated_pages[earlier // PAGE_SIZE - 1].phash)):
+            checkpoint.earlier = InlineCheckpoint(state, layers, earlier, end)
+        elif start:
+            # Without a second snapshot retain the usual resumed prefill path.
+            return None
+    return checkpoint
 
 
 class InlineCheckpoint:
@@ -48,8 +66,11 @@ class InlineCheckpoint:
         self.target = state.target
         self.layers = layers
         self.boundary = boundary
+        # The GDN scan numbers rows from zero, including after a cache hit.
+        self.offset = boundary - state.position
         self.end = end
         self.saved = {}
+        self.earlier = None
 
     def capture(self, key, layer):
         if self.layers[key] is not layer or key in self.saved:
@@ -65,6 +86,10 @@ class InlineCheckpoint:
         page = seq.allocated_pages[self.boundary // PAGE_SIZE - 1]
         if page.kv_position != PAGE_SIZE:
             raise RuntimeError("Incomplete Nova checkpoint page")
+        if self.earlier is not None:
+            # Both stashes and the final page must be complete before writing
+            # either one. Publish the final page last so it stays most recent.
+            self.earlier.publish(job, seq)
         target = self.target.stash_header()
         target["position"] = self.boundary
         target.update(self.saved)
