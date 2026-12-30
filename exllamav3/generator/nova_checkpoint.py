@@ -16,11 +16,22 @@ def _single_sm86(layers):
 
 
 def inline_checkpoint(job, seq, start, end, boundary):
-    """Plan checkpoints for the final chunk, including resumed prompts in edit mode."""
+    """Plan checkpoints for the final chunk of a new or resumed prompt."""
     gen = job.generator
     edits = os.environ.get("EXL3_NOVA_EDIT_CHECKPOINT") == "1"
-    if ((start and not edits) or start < 0 or start % PAGE_SIZE
-            or not 8192 <= end - start <= 32768 or end != len(seq.sequence_ids) - 1
+    rows = end - start
+    short = rows < 8192
+    if short:
+        # Only a real prefix hit qualifies. A small final chunk of a long
+        # cold prompt also has a nonzero start. Keep tiny tails on the
+        # regular path, which can use the dedicated small-row kernels.
+        if (os.environ.get("EXL3_NOVA_SHORT_CHECKPOINT") != "1"
+                or start <= 0 or start != job.cached_pages * PAGE_SIZE
+                or rows <= PAGE_SIZE or end - boundary <= 32):
+            return None
+    elif rows > 32768 or (start and not edits):
+        return None
+    if (start < 0 or start % PAGE_SIZE or end != len(seq.sequence_ids) - 1
             or not 0 < end - boundary < PAGE_SIZE or boundary % PAGE_SIZE
             or len(seq.input_ids) != end + 1 or len(job.sequences) != 1
             or job.time_first_token is not None or job.embeddings
@@ -46,7 +57,7 @@ def inline_checkpoint(job, seq, start, end, boundary):
     checkpoint = InlineCheckpoint(state, layers, boundary, end)
     # An edit before the last full page makes its state unusable. Preserve one
     # earlier state at an existing scan boundary, without splitting any work.
-    if edits:
+    if edits and not short:
         offset = (boundary - start - 1) // _gdn_sub_chunk * _gdn_sub_chunk
         earlier = start + offset
         cache = gen.recurrent_cache

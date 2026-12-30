@@ -59,6 +59,10 @@ It compares the original router with a separate Tensor Core option on fresh 32K 
 The [optional edit checkpoint](EDIT_CHECKPOINT.md) also saves an earlier prefix for late changes
 to a long prompt or a follow-up turn. It defaults to off and uses the existing host cache budget.
 
+The [short follow-up experiment](FOLLOWUP.md) reduces the wait for first output after a prefix
+hit. It keeps the final complete page reusable. It is off by default and works independently of
+the earlier edit checkpoint.
+
 The [32K measurements](ROADMAP.md#fresh-32k-prefill) used the following settings before starting the inference process.
 
 ```bash

@@ -58,15 +58,16 @@ def pair(tokenizer, template, count, position):
     raise ValueError(f"Cannot place edit at token {position}")
 
 
-def send(client, url, model, history, salt, template, text, expected, count, fresh, label):
+def send(client, url, model, history, salt, template, text, expected, count, fresh, label, *, limit=768):
     body = payload(model, history, text, salt)
+    body["max_tokens"] = limit
     parts = []
     start = perf_counter()
     reuse, first, usage = stream_usage(client, url, body, count, fresh, on_content=parts.append)
     wall = perf_counter() - start
     answer = "".join(parts).strip()
     return dict(case=label, n=count, cached=reuse, first_ms=round(first, 2), wall_ms=round(1000*wall, 2),
-                out=usage["completion_tokens"], correct=answer == expected,
+                out=usage["completion_tokens"], correct=None if expected is None else answer == expected,
                 prompt_hash=sha256(template.replace(MARKER, text).encode()).hexdigest())
 
 

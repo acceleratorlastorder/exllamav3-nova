@@ -1579,8 +1579,10 @@ class GatedDeltaNet(Module):
         # recurrent states across blocks so projection/conv/norm scratch stays flat above the
         # sub-chunk size while keeping identical math (FLA scan already sub-chunks at 2048).
         sub = _gdn_sub_chunk
+        # A resumed prompt can cross a reusable page inside a single block.
+        checkpoint = params.get("_nova_checkpoint")
         if (
-            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            sub > 0 and (bsz * seqlen > sub or checkpoint is not None) and seqlen > 1 and
             not save_history and not spec_step and
             "capture" not in params and "capture_sens" not in params
         ):
@@ -1602,7 +1604,6 @@ class GatedDeltaNet(Module):
             out = None
             # Only the recurrent layers need a stop at the last complete page.
             # Keep attention, experts and the draft model on a single pass.
-            checkpoint = params.get("_nova_checkpoint")
             t0 = 0
             while t0 < seqlen:
                 t1 = min(t0 + sub_seq, seqlen)

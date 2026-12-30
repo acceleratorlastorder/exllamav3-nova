@@ -16,6 +16,7 @@ pytestmark = pytest.mark.nogpu
 @pytest.fixture(autouse = True)
 def default_checkpoint_mode(monkeypatch):
     monkeypatch.delenv("EXL3_NOVA_EDIT_CHECKPOINT", raising = False)
+    monkeypatch.delenv("EXL3_NOVA_SHORT_CHECKPOINT", raising = False)
 
 
 def example(monkeypatch, end = 32767):
@@ -41,7 +42,7 @@ def example(monkeypatch, end = 32767):
              recurrent_cache = RecurrentCache(model))
     seq = NS(sequence_ids = range(end + 1), input_ids = range(end + 1), kv_position = 0,
              allocated_pages = [NS(kv_position = PAGE_SIZE, phash = i) for i in range(end // PAGE_SIZE + 1)])
-    job = NS(generator = gen, recurrent_state = PairedState(target), sequences = [seq],
+    job = NS(generator = gen, recurrent_state = PairedState(target), sequences = [seq], cached_pages = 0,
              time_first_token = None, embeddings = [], last_recurrent_checkpoint_pos = None)
     return job, seq, layers
 
@@ -91,11 +92,20 @@ def test_incomplete_capture_is_never_published(monkeypatch):
     assert not job.generator.recurrent_cache
 
 
-@pytest.mark.parametrize("end", [8193, 16383, 32513, 32767])
-def test_gdn_forward_splits_at_prefix_and_processes_tail_once(monkeypatch, end):
+@pytest.mark.parametrize("start,rows", [
+    (0, 8193), (0, 16383), (0, 32513), (0, 32767),
+    (25088, 289), (25088, 670), (25088, 4095), (25088, 4595), (25088, 8191),
+])
+def test_gdn_forward_splits_at_prefix_and_processes_tail_once(monkeypatch, start, rows):
+    end = start + rows
     job, seq, layers = example(monkeypatch, end)
+    if start:
+        monkeypatch.setenv("EXL3_NOVA_SHORT_CHECKPOINT", "1")
+        job.cached_pages = start // PAGE_SIZE
+        seq.kv_position = job.recurrent_state.target.position = start
     cut = end // PAGE_SIZE * PAGE_SIZE
-    snapshot = inline_checkpoint(job, seq, 0, end, cut)
+    snapshot = inline_checkpoint(job, seq, start, end, cut)
+    assert snapshot.offset == cut - start and snapshot.earlier is None
     target = job.recurrent_state.target
     target.cache.get_recurrent_layer = layers.__getitem__
     layer = layers[(0, 0)]
@@ -121,16 +131,47 @@ def test_gdn_forward_splits_at_prefix_and_processes_tail_once(monkeypatch, end):
     module._forward_chunk = chunk
     params = dict(recurrent_states = [target], recurrent_slots = torch.tensor([1]),
                   recurrent_slots_scan = torch.tensor([3]), _nova_checkpoint = snapshot)
-    x = torch.arange(1, end + 1).float().view(1, -1, 1)
+    x = torch.arange(start + 1, end + 1).float().view(1, -1, 1)
     assert torch.equal(module.forward(x, params), x + 1)
-    assert sum(calls[:-1]) == cut and calls[-1] == end - cut
+    assert sum(calls[:-1]) == cut - start and calls[-1] == end - cut
     assert 0 < min(calls) <= max(calls) <= 4096
     assert all((v == cut).all() for v in snapshot.saved[(0, 0)])
     assert (layer.recurrent_state[3] == end).all() and (layer.conv_state[1] == end).all()
     del params["_nova_checkpoint"]
     calls.clear()
     assert torch.equal(module.forward(x, params), x + 1)
-    assert calls == [min(4096, end - t) for t in range(0, end, 4096)]
+    assert calls == [min(4096, end - t) for t in range(start, end, 4096)]
+
+
+@pytest.mark.parametrize("rows", [128, 256, 257, 272, 288, 512, 4096, 4128, 8192, 8193])
+def test_short_checkpoint_retains_fallback(monkeypatch, rows):
+    monkeypatch.setenv("EXL3_NOVA_SHORT_CHECKPOINT", "1")
+    start, end = 25088, 25088 + rows
+    job, seq, _ = example(monkeypatch, end)
+    job.cached_pages = start // PAGE_SIZE
+    seq.kv_position = job.recurrent_state.target.position = start
+    assert inline_checkpoint(job, seq, start, end, end // PAGE_SIZE * PAGE_SIZE) is None
+
+
+def test_short_checkpoint_requires_opt_in_and_prefix_hit(monkeypatch):
+    start, end = 32768, 32768 + 670
+    job, seq, _ = example(monkeypatch, end)
+    seq.kv_position = job.recurrent_state.target.position = start
+    job.cached_pages = start // PAGE_SIZE
+    def build():
+        return inline_checkpoint(job, seq, start, end, start + 512)
+
+    assert build() is None
+    monkeypatch.setenv("EXL3_NOVA_EDIT_CHECKPOINT", "1")
+    assert build() is None
+    monkeypatch.setenv("EXL3_NOVA_SHORT_CHECKPOINT", "1")
+    assert build().earlier is None
+    job.cached_pages -= 1
+    assert build() is None
+    job.cached_pages = 0
+    assert build() is None
+    job, seq, _ = example(monkeypatch, 670)
+    assert inline_checkpoint(job, seq, 0, 670, 512) is None
 
 
 def test_inline_fallbacks(monkeypatch):

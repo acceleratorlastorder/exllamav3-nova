@@ -47,7 +47,9 @@ For a 32,768-token prompt, generation starts from the last input token. The usua
 
 With `EXL3_NOVA_INLINE_CHECKPOINT=1`, attention, routed experts and MTP each see a single 32,767-token prefill. Each Gated DeltaProduct layer pauses its own chunk loop at token 32,512. It copies the committed scan row and convolution state to the host before processing the tail. The generator publishes the snapshot under the full page's hash only after all layers, the target pass, MTP and the page updates have finished. The live state stays at 32,767.
 
-This applies to one fresh text sequence in a single chunk on one SM86 GPU with NemoChonk MTP, a target-only GDN recurrent state, 4,096-row GDN blocks and room for a checkpoint. The pass must cover 8,192 through 32,768 rows and end on a partial page. Reused prefixes, multiple chunks, other models, embeddings, tensor and pipeline parallelism and deterministic mode keep the usual checkpoint path.
+With only inline checkpointing enabled, this applies to one fresh text sequence in a single chunk on one SM86 GPU with NemoChonk MTP, a target-only GDN recurrent state, 4,096-row GDN blocks and room for a checkpoint. The pass must cover 8,192 through 32,768 rows and end on a partial page. Other models, embeddings, tensor and pipeline parallelism and deterministic mode keep the usual checkpoint path.
+
+Two independent options extend this to resumed prompts. The [edit checkpoint](EDIT_CHECKPOINT.md) can save a second prefix in a long final chunk. The [short follow-up option](FOLLOWUP.md) saves one prefix on smaller cache hits. Both default to off.
 
 Increasing `EXL3_MOE_CPU_WSLOTS` from four to eight lets the CPU stage more expert weights ahead of GPU work. At 40 MiB per slot, the two GPU rings need 320 MiB more VRAM together. This setting is independent of `EXL3_MOE_CPU_SLOTS`, the CPU job queue.
 

@@ -29,7 +29,9 @@ For the first row, a change at zero-based token 24,576 leaves 24,576 tokens reus
 
 The experiment supports a single text sequence on one SM86 GPU with NemoChonk MTP and the standard 4,096-row GDN sub-chunks. The final pass must span 8,192 to 32,768 rows, end with a partial page and have a settled target-only recurrent state. The earlier boundary must be at least 8,192 rows into that pass. Long prompts and resumed turns can qualify even when the total context exceeds 32K.
 
-Each extra state costs about 28.1 MiB of host memory on the tested 32-layer GDN configuration with FP32 recurrent state. Nova skips it when the state is present, the disk tier is active or the cache lacks room for both snapshots. The original path handles short turns and ineligible resumed passes. The extra copies can cost time on fresh requests and use space that would otherwise be available to later turns.
+Each extra state costs about 28.1 MiB of host memory on the tested 32-layer GDN configuration with FP32 recurrent state. Nova skips it when the state is present, the disk tier is active or the cache lacks room for both snapshots. The extra copies can cost time on fresh requests and use space that would otherwise be available to later turns.
+
+The separate [short follow-up option](FOLLOWUP.md) can save a single prefix on smaller cache hits. Enabling the edit option alone leaves those turns unchanged.
 
 ## Reproduce
 
