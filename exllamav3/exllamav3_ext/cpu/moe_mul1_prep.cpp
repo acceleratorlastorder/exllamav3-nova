@@ -111,23 +111,119 @@ inline int32_t hsum_epi32_avx2(__m256i v)
     return sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
 }
 
-// The activation layouts of one int8 row (see PreparedIn); splat_pair takes the 8 values as 4 pairs
+// Nova's two expert projections have K = 768 or 4096 and consume only
+// splat_pair. Reduce the maximum over independent 32-float blocks.
+M1_TARGET_AVX2
+M1_ALWAYS_INLINE float nova_absmax(const float* src, int k)
+{
+    const __m256i mask = _mm256_set1_epi32(0x7fffffff);
+    __m256i acc[4] = {};
+    for (int i = 0; i < k; i += 32)
+    {
+        #pragma GCC unroll 4
+        for (int j = 0; j < 4; ++j)
+        {
+            const __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(src + i + j * 8));
+            acc[j] = _mm256_max_epi32(acc[j], _mm256_and_si256(bits, mask));
+        }
+    }
+    // Nonnegative finite IEEE-754 values sort in integer order. Keep the
+    // original reduction for non-finite and subnormal maxima.
+    const __m256i v = _mm256_max_epi32(_mm256_max_epi32(acc[0], acc[1]), _mm256_max_epi32(acc[2], acc[3]));
+    __m128i t = _mm_max_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    t = _mm_max_epi32(t, _mm_shuffle_epi32(t, 0x4e));
+    t = _mm_max_epi32(t, _mm_shuffle_epi32(t, 0xb1));
+    const int bits = _mm_cvtsi128_si32(t);
+    if (bits >= 0x7f800000 || (bits && bits < 0x00800000)) return row_absmax_avx2(src, k);
+    return _mm_cvtss_f32(_mm_castsi128_ps(t));
+}
+
+// Each lane adds at most 256 signed activations with magnitude <= 127.
+// The horizontal reduction widens pairs before summing across lanes.
+M1_TARGET_AVX2
+M1_ALWAYS_INLINE int nova_sum_i16(__m256i v)
+{
+    return hsum_epi32_avx2(_mm256_madd_epi16(v, _mm256_set1_epi16(1)));
+}
+
 template<bool Direct>
+M1_TARGET_AVX2
+M1_ALWAYS_INLINE void nova_store_pairs(__m256i v, int32_t* dst)
+{
+    // PACKSSDW interleaves 64-bit groups from the two input vectors.
+    if constexpr (Direct)
+    {
+        const auto order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            4, 5, 0, 1, 6, 7, 2, 3, 12, 13, 8, 9, 14, 15, 10, 11));
+        v = _mm256_shuffle_epi8(v, order);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_permute4x64_epi64(v, 0xd8));
+}
+
+template<bool Direct, bool Wide>
+M1_TARGET_AVX2
+M1_ALWAYS_INLINE int nova_quantize_pairs(const float* src, int k, float amax, int32_t* pairs,
+                                         float* scales, int32_t* sums)
+{
+    static_assert(WIDE_LEVELS == 127 * 128);
+    static_assert(4096 / 16 * 127 <= INT16_MAX);
+    constexpr int limit = Wide ? WIDE_LEVELS : 127;
+    const float q = amax > 0.0f ? amax * (1.0f / limit) : 1.0f;
+    const __m256 rq = _mm256_set1_ps(amax > 0.0f ? static_cast<float>(limit) / amax : 1.0f);
+    const __m256i lo = _mm256_set1_epi16(-limit), hi = _mm256_set1_epi16(limit);
+    __m256i sum = _mm256_setzero_si256(), extra = _mm256_setzero_si256();
+    for (int i = 0; i < k; i += 16)
+    {
+        const __m256i a = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i), rq));
+        const __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 8), rq));
+        // Saturating to i16 before clamping preserves every value in [-limit, limit].
+        __m256i v = _mm256_min_epi16(hi, _mm256_max_epi16(lo, _mm256_packs_epi32(a, b)));
+        if constexpr (Wide)
+        {
+            const __m256i high = _mm256_srai_epi16(_mm256_add_epi16(v, _mm256_set1_epi16(64)), 7);
+            const __m256i low = _mm256_sub_epi16(v, _mm256_slli_epi16(high, 7));
+            nova_store_pairs<Direct>(low, pairs + k / 2 + i / 2);
+            extra = _mm256_add_epi16(extra, low);
+            v = high;
+        }
+        else
+            extra = _mm256_sub_epi16(extra, _mm256_cmpeq_epi16(v, _mm256_setzero_si256()));
+        sum = _mm256_add_epi16(sum, v);
+        nova_store_pairs<Direct>(v, pairs + i / 2);
+    }
+    sums[0] = nova_sum_i16(sum);
+    if constexpr (Wide)
+    {
+        scales[0] = q * 128.0f;
+        scales[1] = q;
+        sums[1] = nova_sum_i16(extra);
+        return 0;
+    }
+    scales[0] = q;
+    return nova_sum_i16(extra);
+}
+
+template<bool Direct>
+M1_TARGET_AVX2
+int nova_prepare_pairs(const float* src, int k, int32_t* pairs, PreparedIn& p, int r, int slot)
+{
+    const float amax = nova_absmax(src, k);
+    const int zeros = nova_quantize_pairs<Direct, false>(src, k, amax, pairs, p.q + slot, p.sum_x8 + slot);
+    if (g_wide_rows && amax > 0.0f && zeros * WIDE_ZERO_DIV > k)
+    {
+        nova_quantize_pairs<Direct, true>(src, k, amax, pairs, p.q + slot, p.sum_x8 + slot);
+        p.wide[r] = 1;
+        return slot + 2;
+    }
+    return slot + 1;
+}
+
+// The activation layouts of one int8 row (see PreparedIn); splat_pair takes the 8 values as 4 pairs
 M1_TARGET_AVX2
 M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
 {
     if (splat_pair)
     {
-        if constexpr (Direct)
-        {
-            // Both lanes contain four signed i32 values. Gather their low
-            // halfwords in GEMV order, then join the two low qwords.
-            const auto order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-                8, 9, 0, 1, 12, 13, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1));
-            const auto packed = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(v, order), 0xd8);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(splat_pair), _mm256_castsi256_si128(packed));
-            return;  // The swizzled integer AVX2 tier only consumes splat_pair.
-        }
         // Per qword (x[2j], x[2j+1]): the odd dword's low 16 bits shifted down next to the even
         // one's, then the even dwords compacted into the low 128 bits
         const __m256i low16 = _mm256_and_si256(v, _mm256_set1_epi32(0xffff));
@@ -152,7 +248,6 @@ M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_du
 
 // A row as two int8 rows, k apart in splat / splat_dup: the value in steps of amax / WIDE_LEVELS,
 // split into a high part in steps of 128 and the remainder
-template<bool Direct>
 M1_TARGET_AVX2
 void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair,
     int k, float amax, float* q_out, int32_t* s_out)
@@ -171,9 +266,9 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
         const __m256i vl = _mm256_sub_epi32(v, _mm256_slli_epi32(vh, 7));
         vsum_h = _mm256_add_epi32(vsum_h, vh);
         vsum_l = _mm256_add_epi32(vsum_l, vl);
-        store_x8_avx2<Direct>(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+        store_x8_avx2(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
                       splat_pair ? splat_pair + i / 2 : nullptr);
-        store_x8_avx2<Direct>(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
+        store_x8_avx2(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
                       splat_pair ? splat_pair + k / 2 + i / 2 : nullptr);
     }
     q_out[0] = q * 128.0f;
@@ -183,7 +278,6 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
 }
 
 // Returns the number of activations that came out zero
-template<bool Direct>
 M1_TARGET_AVX2
 int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair,
     int k, float amax, float& q_out, int32_t& s_out)
@@ -202,7 +296,7 @@ int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int3
         v = _mm256_min_epi32(hi, _mm256_max_epi32(lo, v));
         vsum = _mm256_add_epi32(vsum, v);
         vzero = _mm256_sub_epi32(vzero, _mm256_cmpeq_epi32(v, _mm256_setzero_si256()));
-        store_x8_avx2<Direct>(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+        store_x8_avx2(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
                       splat_pair ? splat_pair + i / 2 : nullptr);
     }
     s_out = hsum_epi32_avx2(vsum);
@@ -284,14 +378,18 @@ int quantize_row(const float* dst, const MoeCpuMatrix& mat, PreparedIn& p, int r
     int32_t s;
     if (td.uses_avx2_prep)
     {
+        // The Nova matrix predicate bounds K to 768 or 4096. Both AVX2
+        // schedules use only pairs on these swizzled integer projections.
+        if (avx2_swz_int && splat_pair && !splat && !splat_dup && nova_avx2_matrix(mat))
+        {
+            const auto prepare = nova_direct_pairs(mat) ? nova_prepare_pairs<true> : nova_prepare_pairs<false>;
+            return prepare(dst, k, splat_pair, p, r, slot);
+        }
         const float amax = row_absmax_avx2(dst, k);
-        const bool direct = splat_pair && nova_direct_pairs(mat);
-        const auto quantize = direct ? quantize_row_avx2<true> : quantize_row_avx2<false>;
-        const int zeros = quantize(dst, splat, splat_dup, splat_pair, k, amax, q, s);
+        const int zeros = quantize_row_avx2(dst, splat, splat_dup, splat_pair, k, amax, q, s);
         if (g_wide_rows && amax > 0.0f && zeros * WIDE_ZERO_DIV > k)
         {
-            const auto wide = direct ? quantize_row_wide_avx2<true> : quantize_row_wide_avx2<false>;
-            wide(dst, splat, splat_dup, splat_pair, k, amax, p.q + slot, p.sum_x8 + slot);
+            quantize_row_wide_avx2(dst, splat, splat_dup, splat_pair, k, amax, p.q + slot, p.sum_x8 + slot);
             p.wide[r] = 1;
             return slot + 2;
         }

@@ -66,6 +66,38 @@ def worker():
                             results[key] = hashlib.sha256(out.numpy().tobytes()).hexdigest()
             finally:
                 ext.exl3_moe_cpu_free_layer(handle)
+
+    # Undo the block Hadamard (up to a common scale) to choose the exact
+    # zero count seen by the quantizer. The third through fifth rows straddle
+    # the wide-row threshold. Adjacent wide rows also exercise slot offsets.
+    k, n = 768, 4096
+    basis = torch.ones(1, 1)
+    for _ in range(7):
+        basis = torch.kron(basis, torch.tensor([[1., 1.], [1., -1.]]))
+    target = torch.ones(8, k)
+    target[0].zero_()
+    target[1].neg_()
+    for i, zeros in enumerate((k // 16 - 1, k // 16, k // 16 + 1), 2):
+        target[i, :zeros] = 0
+    target[5, 1:] = 0
+    target[6] = torch.tensor([1., 1 / 256, -1., -1 / 256]).repeat(k // 4)
+    x = ((target.view(-1, 128) @ basis) / 128).view_as(target).half()
+    assert torch.equal(x.float().view(-1, 128) @ basis, target.view(-1, 128))
+    sel = torch.zeros((len(x), 1), dtype=torch.long)
+    weights = torch.ones_like(sel, dtype=torch.half)
+    for tier in ("avx2", "avx2_sk"):
+        ext.exl3_moe_cpu_select_tier(tier)
+        up, down = matrices(k, n, 2.0, True), matrices(n, k, 2.0, True)
+        up[1][0].fill_(1)
+        handle = ext.exl3_moe_cpu_make_layer([], [], [], *up, *down, [], [], [], 6, 7.0, 0.0, 1)
+        try:
+            for threads in (1, 11):
+                out = torch.full(x.shape, float("nan"))
+                ext.exl3_moe_cpu_forward(handle, x, sel, weights, out, threads)
+                assert torch.isfinite(out).all() and out[1:].abs().max() > 0
+                results[str((tier, "boundaries", threads))] = hashlib.sha256(out.numpy().tobytes()).hexdigest()
+        finally:
+            ext.exl3_moe_cpu_free_layer(handle)
     print(json.dumps(results))
 
 

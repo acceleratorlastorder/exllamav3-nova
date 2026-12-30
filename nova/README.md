@@ -105,6 +105,8 @@ For an A/B test, set `EXL3_NOVA_VERIFY_MOE=0` before starting a new process to r
 
 On x86-64 Linux with AVX2, [the two-bit CPU experiment](AVX2.md) covers the 768 × 4096 and 4096 × 768 swizzled integer mul1 projections. It works with both automatic AVX2 tiers and the normal worker selection. The setting is off by default. An upstream wheel lacks this code, even if its Python version matches. The companion CUDA build above remains separate.
 
+The same switch enables [16-value activation packing](QUANTIZE.md) on both AVX2 tiers. This keeps the standard pair layout unless the separate [direct packing experiment](ACTIVATIONS.md) is enabled.
+
 From this checkout in an activated build environment with PyTorch and CUDA, build a private native extension for the RTX 3090. Keep its directory ahead of installed wheels in both the server and worker Python paths.
 
 ```bash
@@ -120,7 +122,7 @@ source nova/sm86.env
 export EXL3_NOVA_AVX2=1
 ```
 
-The check launches separate CPU processes and compares 360 complete expert forwards. Add `--benchmark` to also run ten throughput probes per setting with 11 CPU workers. It requires a native build containing the switch. The first eligible kernel call logs `Nova AVX2 2-bit expert kernel active` once per process. The probe can trigger that message. Check the worker startup line for `avx2` or `avx2-splitk` to confirm the selected tier. To return to the normal kernel in the same build, unset `EXL3_NOVA_AVX2` and restart the worker. To return to a previously installed extension, also remove the private build directory from the import path and restart the server.
+The check launches separate CPU processes and compares 364 complete expert forwards. Add `--pairs` to exercise both activation layouts with wide rows enabled and disabled. Add `--benchmark` to run ten throughput probes per setting with 11 CPU workers. It requires a native build containing the switch. The first eligible kernel call logs `Nova AVX2 2-bit expert kernel active` once per process. The probe can trigger that message. Check the worker startup line for `avx2` or `avx2-splitk` to confirm the selected tier. To return to the normal kernel in the same build, unset `EXL3_NOVA_AVX2` and restart the worker. To return to a previously installed extension, also remove the private build directory from the import path and restart the server.
 
 ## Optional AVX2 scheduling for repeated experts
 
