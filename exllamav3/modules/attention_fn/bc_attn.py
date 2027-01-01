@@ -50,6 +50,12 @@ while building the path raise.
 """
 
 bc_attn_enable = os.environ.get("EXL3_BC_ATTN", "1") != "0"
+# The 1.7.6 wheel bakes the score stride into the compiled kernel and
+# supplies one fewer launch argument, even when the scores fit statically.
+_dynamic_scores_abi = getattr(ext, "HAS_QSA_DYNAMIC_SCORES", False) or (
+    "qsa_scores_cap" in (ext.BC_Attention.configure_slot_qsa.__doc__ or "")
+    and "qsa_scores" in (ext.BC_Attention.run.__doc__ or "")
+)
 
 # EXL3_BC_ATTN_TRACE=1: print build/decline per module/layer (activation check for A/B tests)
 _bc_trace = os.environ.get("EXL3_BC_ATTN_TRACE", "0") != "0"
@@ -493,7 +499,7 @@ class BCAttn:
             # inside autosplit's transient window so growing context/batch cannot OOM later.
             static_limit = int(os.environ.get("EXL3_QSA_STATIC_SCORE_MB", "16")) << 20
             score_bytes = self._cap_r * self.qsa_scores_cap * self.qsa_idx.SCORE_DTYPE.itemsize
-            self.qsa_dynamic_scores = score_bytes > static_limit
+            self.qsa_dynamic_scores = _dynamic_scores_abi and score_bytes > static_limit
         else:
             self.qsa_scores_cap = 0
             self.qsa_dynamic_scores = False
@@ -933,6 +939,9 @@ class BCAttn:
                 SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                 DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
+            if not _dynamic_scores_abi:
+                fewq_sig["S_stride"] = "constexpr"
+                fewq_consts["S_stride"] = s_max
             # Halve BLOCK_N until the key tile fits shared memory (e.g. Turing sm_75: 65536 B
             # without cp.async needs 64 instead of 128). The kernel grid-strides its tiles and
             # s_max is a multiple of 128, so every value in the ladder divides it evenly.
@@ -992,6 +1001,7 @@ class BCAttn:
             k_sp_combine = _compile_kernel(dev, sp_combine_kernel, sp_sig_c, sp_consts_c, 4, 1, pointer_range_32 = ROCM)
             k_sp_combine.grid_y = (block_h // sp_rows_sub) * (self.head_dim // sp_d_sub)
 
+        cap_args = (self.qsa_scores_cap if regime == 1 else 0,) if _dynamic_scores_abi else ()
         self.bc.configure_slot_qsa(
             bsz, q_len, regime,
             qk, q, kraw,
@@ -1002,7 +1012,7 @@ class BCAttn:
             fewq_gy, splits, split_len, programs,
             dsa_arr,
             dsa_qin, dsa_knorm, k_dsa_q_norm, k_dsa_k_norm,
-            self.qsa_scores_cap if regime == 1 else 0,
+            *cap_args,
         )
 
     # ---- Hot block cache (sysmem-offloaded QSA layer) ------------------------------------------
@@ -1103,7 +1113,7 @@ class BCAttn:
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
                     position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
-                    use_lora = use_lora, qsa_scores = qsa_scores)
+                    use_lora = use_lora, **({"qsa_scores": qsa_scores} if qsa_scores is not None else {}))
         return y
 
 

@@ -21,7 +21,7 @@ _nova_prefill_gate = os.environ.get("EXL3_NOVA_PREFILL_GATE") == "1"
 _flash_route = os.environ.get("EXL3_NOVA_FLASH_ROUTE") == "1"
 # The v1.7.6 wheel and the new sources share a version. Only the new
 # binding declares the ninth named argument. Missing docs use the fallback.
-_native_logit_bias = "bias_on_logits" in (ext.routing_ds3_group.__doc__ or "")
+_native_logit_bias = getattr(ext, "HAS_DS3_LOGIT_BIAS", False) or "bias_on_logits" in (ext.routing_ds3_group.__doc__ or "")
 # DS3 fp32 projection via ext.routing_gemv_f32: wins 3.5-19x through 128 rows on ROCm, while on CUDA
 # fp32 matmul overtakes it past ~32 rows on wide gates (K=7168, E=256). Keeping <= 32 on CUDA preserves
 # decode/spec-decode bit-identity (DECODE_MAX_BSZ = 32) without slowing down R = 64..128 batches.
