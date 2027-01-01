@@ -41,6 +41,43 @@ return to the previous preset, start a fresh process with `--adaptive-3090`.
   use the existing paths. A failed CUDA launch raises an error. Check the
   layer and graph counts printed by the benchmark.
 
+### Turbo on the upstream integration branch
+
+The Turbo preset enables three additional changes. Each can be disabled
+independently by setting the corresponding environment variable to `0`
+before launching Python. Other presets keep their previous defaults.
+
+* `EXL3_NOVA_FLASH_WIDE` fuses the three-stream residual sum and RMSNorm
+  for prompts, the 12 attention-only blocks and the four dense blocks.
+  Attention and the MLP still run through their normal interfaces.
+  The single-token MoE shortcut retains its separate graph path.
+  Rebuild `flash_residual` to enable the row entry points. An older
+  helper still works for the original shortcut.
+* `EXL3_NOVA_FLASH_DSA` reconstructs each 6-bit EXL3 indexer query
+  matrix once into FP16 for the attention graph. The 12 matrices use
+  132 MiB per cache. The graph handles one token from one sequence.
+  Multi-row prompts use the original EXL3 projection and maintain the
+  same indexer planes. Runtime adapters on the indexer force the eager
+  path. Projection rounding can affect the selected tokens in sparse
+  attention and change generated text.
+* `EXL3_NOVA_FLASH_ASYNC` copies routing counts to pinned host buffers
+  after each scheduled layer has read its resident weights. The CPU
+  can submit two more scheduled updates before reading those counts.
+  The queue drains before reusing a layer or beginning a multi-row prompt.
+  Each updated layer waits for its last weight transfer before translating
+  the next set of router IDs. The refresh interval and two-expert transfer
+  budget are unchanged.
+
+For comparison with the previous Turbo paths, start a new session with
+these settings. The rebuilt helper uses the same RMSNorm math flags as
+the main extension.
+
+```powershell
+$env:EXL3_NOVA_FLASH_WIDE = "0"
+$env:EXL3_NOVA_FLASH_DSA = "0"
+$env:EXL3_NOVA_FLASH_ASYNC = "0"
+```
+
 ## Adaptive expert placement
 
 Run this in a clean shell at the repository root with the matching native
@@ -234,7 +271,7 @@ reused exactly 256 tokens and returned the new value correctly.
 | 4,096 | 44 | 797.01 | 12.46 | 5.25 s |
 | 8,192 | 61 | 1,116.00 | 12.71 | 7.48 s |
 
-### Turbo measurements
+### Turbo measurements at ddf8a624
 
 The Windows launcher used the same 3090, checkpoint, 16K context,
 14 workers, prompts, warm-up and greedy output lengths as the adaptive
@@ -276,3 +313,54 @@ changed, with 256 tokens reused on the second request.
 |---:|---:|---:|---:|---:|
 | 4,096 | 40 | 889.77 | 16.63 | 4.70 s |
 | 8,192 | 51 | 1,226.61 | 16.73 | 6.76 s |
+
+### Turbo with fused residuals and DSA decode
+
+The [upstream integration at 809bc0b2](UPSTREAM.md) and this revision
+ran the same uncached inventory workload on Windows with the same model,
+wheel, cache size, CPU split and worker settings. The new run used the
+rebuilt SM86 residual helper. The table excludes the 512-token warm-up.
+The first row combines two 128-token generations by total tokens divided
+by total time. The remaining rows each cover one prompt. Rates are tokens/s.
+
+| Input / output | Prior prefill | New prefill | Prior generation | New generation | New first token |
+|---|---:|---:|---:|---:|---:|
+| 512 / 128 | 304.76 | 306.86 | 19.15 | 19.96 | 1.73 s |
+| 2,048 / 16 | 786.00 | 847.18 | 14.53 | 15.82 | 2.48 s |
+| 4,096 / 64 | 1,045.53 | 1,103.12 | 16.52 | 18.65 | 3.77 s |
+| 8,192 / 64 | 1,361.31 | 1,468.20 | 16.83 | 17.78 | 5.64 s |
+
+This run peaked at 19.34 GiB allocated by PyTorch and returned both
+known answers. A first trial with graphs also enabled for short prompts
+reached 21.36 generation tokens/s at 512 and 18.45 at 8,192. Compiling
+three additional attention kernels coincided with a 1.82 s prefill for
+the 17-token check. The single-token graph restriction kept that prompt
+on the original projection and the repeat took 0.46 s. Timings vary with
+system load, cache state and the generated tokens.
+
+The residuals and normalized inputs matched the reference in sampled
+checks from four checkpoint blocks at 1, 7, 128, 511 and 2,048 rows.
+For 192 attention outputs at 512 and 4,096 context, the minimum cosine
+similarity against eager execution exceeded 0.999999. This comparison
+does not establish model quality equivalence.
+
+The Python retrieval tests used a fresh load for each run. Each 4,096-token
+request generated 44 tokens on the new paths and 40 on the prior revision.
+The 8,192-token requests all generated 61. The second new run had roughly
+1 GiB of available system RAM during inference. Those timings include any
+memory pressure. The slot verification ran after the timed prompts.
+
+| Python input | Run | Prefill t/s | Generation t/s | First token |
+|---:|---|---:|---:|---:|
+| 4,096 | Prior | 883.45 | 16.62 | 4.72 s |
+| 4,096 | First | 925.74 | 15.67 | 4.52 s |
+| 4,096 | Repeat | 848.66 | 12.73 | 4.92 s |
+| 8,192 | Prior | 1,230.58 | 17.33 | 6.72 s |
+| 8,192 | First | 1,309.85 | 17.04 | 6.32 s |
+| 8,192 | Repeat | 1,075.08 | 12.50 | 7.72 s |
+
+Both new runs recovered the two tags and the changed tag in the prefix
+test with 256 reused tokens. Neither showed faster generation on code.
+After 1,121 decode promotions, the repeat verified all 1,008 GPU slots
+against the CPU arena. The router maps agreed, and both packed projections
+and their input and output scales matched exactly.

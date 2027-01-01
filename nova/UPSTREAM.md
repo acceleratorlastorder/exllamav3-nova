@@ -53,7 +53,10 @@ Triton stride. The optional Windows setting `EXL3_WDDM_NVML_FREE=1`
 queries dedicated free VRAM via NVML for placement. The default still
 uses the CUDA memory budget.
 
-## RTX 3090 measurements
+## RTX 3090 measurements at 809bc0b2
+
+The [next Turbo measurements](FLASH.md#turbo-with-fused-residuals-and-dsa-decode)
+use the integration results below as their baseline.
 
 The Windows runs used the native 1.75 bpw Flash checkpoint, Ryzen 9 5950X,
 128 GiB RAM, 14 CPU workers and PCIe 4.0 x16. Both revisions ran the same
