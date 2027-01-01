@@ -33,8 +33,14 @@ def rel_rms(a, b) -> float:
 
 def build(directory, device, k, n, K, codebook, bias, seed, **infer_params):
     t = checkpoint_tensors(KEY, k, n, K, generator(seed), codebook = codebook, bias = bias)
-    module = Linear(module_config(t, directory, **infer_params), KEY, k, n)
-    module.load(device)
+    config = module_config(t, directory, **infer_params)
+    try:
+        module = Linear(config, KEY, k, n)
+        module.load(device)
+    finally:
+        # Each parametrized case opens a different checkpoint. Its persistent
+        # file handles are no longer needed after loading the weights.
+        config.stc.close()
     assert module.quant_type == "exl3"
     return module, {name: v.to(device) for name, v in t.items()}
 
