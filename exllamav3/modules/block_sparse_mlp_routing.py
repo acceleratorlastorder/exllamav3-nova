@@ -10,17 +10,22 @@ import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
 from ..util.device_copy import to_device
+from ..util.backend import ROCM
 from ..ext import exllamav3_ext as ext
 from ..util.tensor import g_tensor_cache
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
 ROUTING_CACHE_ROWS = 128
-_nova_router = os.environ.get("EXL3_NOVA_ROUTER") == "1"
+_nova_router = os.environ["EXL3_NOVA_ROUTER"] == "1" if "EXL3_NOVA_ROUTER" in os.environ else None
 _nova_prefill_gate = os.environ.get("EXL3_NOVA_PREFILL_GATE") == "1"
 _flash_route = os.environ.get("EXL3_NOVA_FLASH_ROUTE") == "1"
 # The v1.7.6 wheel and the new sources share a version. Only the new
 # binding declares the ninth named argument. Missing docs use the fallback.
 _native_logit_bias = "bias_on_logits" in (ext.routing_ds3_group.__doc__ or "")
+# DS3 fp32 projection via ext.routing_gemv_f32: wins 3.5-19x through 128 rows on ROCm, while on CUDA
+# fp32 matmul overtakes it past ~32 rows on wide gates (K=7168, E=256). Keeping <= 32 on CUDA preserves
+# decode/spec-decode bit-identity (DECODE_MAX_BSZ = 32) without slowing down R = 64..128 batches.
+ROUTING_DS3_GEMV_MAX_R = ROUTING_CACHE_ROWS if ROCM else 32
 
 # Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
 # instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
@@ -41,8 +46,8 @@ def _use_fast_f32(bsz, cfg, y, params) -> bool:
     )
 
 
-def _routing_buffers(cfg, bsz, device):
-    """Router outputs for a multi-row call: (router_logits (bsz, E) cfg.logits_dtype, selected_experts
+def _routing_buffers(cfg, bsz, device, logits_dtype: torch.dtype | None = None):
+    """Router outputs for a multi-row call: (router_logits (bsz, E) logits_dtype, selected_experts
     (bsz, K) long, routing_weights (bsz, K) half). Decode/MTP-class row counts (verify windows,
     small batches: up to ROUTING_CACHE_ROWS) take bucketed workspaces from the per-device static
     cache, shared by every MoE layer on the device: a layer's routing outputs are consumed by
@@ -51,14 +56,15 @@ def _routing_buffers(cfg, bsz, device):
     of one static per shape. Prefill-sized calls allocate per call (not CPU-bound, and the
     static cache is meant to hold only small buffers)."""
     E, K = cfg.num_experts, cfg.num_experts_per_tok
+    ldtype = cfg.logits_dtype if logits_dtype is None else logits_dtype
     if bsz <= ROUTING_CACHE_ROWS:
         return (
-            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, E), cfg.logits_dtype, "moe_route_logits")[:bsz],
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, E), ldtype, "moe_route_logits")[:bsz],
             g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.long, "moe_route_sel")[:bsz],
             g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.half, "moe_route_w")[:bsz],
         )
     return (
-        torch.empty((bsz, E), dtype = cfg.logits_dtype, device = device),
+        torch.empty((bsz, E), dtype = ldtype, device = device),
         torch.empty((bsz, K), dtype = torch.long, device = device),
         torch.empty((bsz, K), dtype = torch.half, device = device),
     )
@@ -236,49 +242,52 @@ def routing_ds3(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
     with hundreds of experts the selection margins sit below fp16 resolution), group scores
     from each group's two best biased keys (score-space or logit-space), the topk_group best
-    groups eligible, top-K over those, weights from the unbiased scores. Single rows project
-    with the fixed-order fp32 GEMV, other row counts with an fp32 matmul; selection and
-    weights run in one kernel (routing_ds3_group). The torch composition stays for the
-    all-experts calibration pass."""
+    groups eligible, top-K over those, weights from the unbiased scores. Up to
+    ROUTING_DS3_GEMV_MAX_R rows project with the fixed-order fp32 GEMV, larger batches with an
+    fp32 matmul; selection and weights run in one kernel (routing_ds3_group). The torch
+    composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits = bias_on_logits)
     E = cfg.num_experts
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
     if bsz == 1:
-        _gate_t(cfg)
         if cfg.router_logits_f32_bsz1 is None:
             cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = y.device)
         logits = cfg.router_logits_f32_bsz1
-        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
         selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
-    elif (_nova_router and 2 <= bsz <= 16 and E == 512 and cfg.num_experts_per_tok == 10
-          and cfg.gate_tensor.shape == (3072, E) and cfg.gate_tensor.dtype == torch.half
-          and y.is_cuda and y.is_contiguous() and y.dtype == torch.half and y.numel() == bsz * 3072
-          and y.data_ptr() % 4 == 0 and y.device == cfg.gate_tensor.device
-          and not params.get("prefill") and not params.get("use_lora") and "backend" not in params
-          and torch.version.hip is None and torch.cuda.get_device_capability(y.device) == (8, 6)
-          and not torch.are_deterministic_algorithms_enabled()):
-        # The CUDA binding accepts more than one row. Match the single-row FP32
-        # reduction and reuse its gate layout. The generic DS3 workspace is half.
-        if cfg.gate_tensor_t is None:
-            cfg.gate_tensor_t = cfg.gate_tensor.T.contiguous()
-        logits = g_tensor_cache.get(y.device, (16, E), torch.float, "nova_ds3_logits")[:bsz]
-        ext.routing_gemv_f32(y.view(bsz, 3072), cfg.gate_tensor_t, logits)
-        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+    else:
+        logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device, logits_dtype = torch.float)
+    y2 = y.reshape(-1, y.shape[-1])
+    use_gemv = (
+        bsz <= ROUTING_DS3_GEMV_MAX_R and y2.dtype == cfg.gate_tensor.dtype == torch.half
+        and (y2.shape[-1] & 1) == 0
+    )
+    # Explicit Nova router settings keep the original NemoChonk verification
+    # policy. With no override, follow upstream's per-backend crossover.
+    if (use_gemv and bsz > 1 and _nova_router is not None and E == 512 and cfg.num_experts_per_tok == 10
+            and cfg.gate_tensor.shape == (3072, E)):
+        use_gemv = (_nova_router and bsz <= 16 and y.is_cuda and y.is_contiguous()
+                    and not params.get("prefill") and not params.get("use_lora") and "backend" not in params
+                    and torch.version.hip is None and torch.cuda.get_device_capability(y.device) == (8, 6)
+                    and not torch.are_deterministic_algorithms_enabled())
+    if use_gemv:
+        if not y2.is_contiguous():
+            y2 = y2.contiguous()
+        _gate_t(cfg)
+        use_gemv = (
+            (y2.data_ptr() & 3) == 0
+            and cfg.gate_tensor_t.is_contiguous()
+            and (cfg.gate_tensor_t.data_ptr() & 3) == 0
+        )
+    if use_gemv:
+        ext.routing_gemv_f32(y2, cfg.gate_tensor_t, logits)
     elif _nova_prefill_gate and _use_nova_prefill_gate(bsz, cfg, y, params):
-        # Both operands are already half. Request FP32 accumulation and output
-        # directly, avoiding a full activation cast. The different reduction
-        # order can change near-ties, so this is a separate opt-in path.
-        logits = torch.empty((bsz, E), dtype = torch.float, device = y.device)
         ext.hgemm(y, cfg.gate_tensor, logits)
-        selected_experts = torch.empty((bsz, cfg.num_experts_per_tok), dtype = torch.long, device = y.device)
-        routing_weights = torch.empty_like(selected_experts, dtype = torch.half)
     else:
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
-        logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor_f32)
-        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        torch.matmul(y2.float(), cfg.gate_tensor_f32, out = logits)
     return _ds3_group(cfg, logits, selected_experts, routing_weights, bias_on_logits)
 
 
