@@ -85,8 +85,10 @@ class HostPool:
         # driver's pageable path one fault at a time, which on unified-memory parts (GB10) stalls a job's first
         # checkpoint; touching the pages on the CPU first costs next to nothing. By memset, since torch.zeros wakes every
         # OpenMP thread for a buffer of this size, which took 6 ms per MiB on a 32-thread CPU with other work
-        buffer = torch.empty(shape, dtype = dtype)
-        ctypes.memset(buffer.data_ptr(), 0, buffer.numel() * buffer.element_size())
+        buffer = torch.empty(shape, dtype = dtype, device = "cpu")
+        nbytes = buffer.numel() * buffer.element_size()
+        if nbytes:
+            ctypes.memset(buffer.data_ptr(), 0, nbytes)
         return buffer
 
     def give(self, obj):

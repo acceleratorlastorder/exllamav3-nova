@@ -1244,7 +1244,7 @@ class Job:
                     if match_banned:
                         set_checkpoint()
                 else:
-                    self.hash_deferred_pages()
+                    unset_checkpoint()
                 self.held_text = test_decode
                 return emit(results)
             # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any

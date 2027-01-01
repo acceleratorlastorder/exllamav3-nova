@@ -2,7 +2,6 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 import heapq
-import numpy as np
 import torch
 import hashlib
 from dataclasses import dataclass

@@ -253,13 +253,14 @@ def test_page_completed_as_hold_starts_is_not_hashed_before_rewind():
 
 
 def test_page_completed_by_incomplete_character_is_hashed_after_rewind():
-    # A rewind keeps the checkpoint with offset 0. Nothing is held then, so the page must not stay deferred
+    # A rewind keeps the checkpoint with offset 0. Accepting a non-banned incomplete UTF-8 token
+    # advances past that frontier, so the deferred page must be hashed and the stale checkpoint cleared
     job, hashed = _page_boundary_job()
     for token in (0, 1, 3):
         _sample(job, token)
     job.sequences[0].allocated_pages[0].kv_position = PAGE_SIZE
     assert "text" not in _sample(job, 5)
-    assert job.checkpoint["offset"] == 0
+    assert job.checkpoint is None
     assert hashed == [0]
 
 

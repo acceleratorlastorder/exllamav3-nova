@@ -1800,6 +1800,8 @@ class DiskPageCache:
                         self._schedule_refresh()
         finally:
             conn.close()
+            with self._lock:
+                self._done_cv.notify_all()
 
 
     _REPORTED = ("page_writes", "page_write_bytes", "state_writes", "page_reads", "page_read_bytes", "state_reads")
@@ -1896,6 +1898,7 @@ class DiskPageCache:
             else:
                 kept.append(q)
         self._queue = kept
+        self._done_cv.notify_all()
 
 
     def abort(self):
@@ -2290,7 +2293,7 @@ class DiskPageCache:
             return self.flush()
         with self._lock:
             for i, op in enumerate(self._queue):
-                if op[0] == "delete" and op[2] == phash:
+                if op[0] == "delete" and op[1] == "page" and op[2] == phash:
                     break       # the file this write replaces has to go first
                 if op[0] == "page" and op[1] == phash:
                     del self._queue[i]
@@ -2299,7 +2302,7 @@ class DiskPageCache:
             self._urgent += 1
             try:
                 self._cv.notify()
-                while phash in self.pending_pages:
+                while phash in self.pending_pages and self._writer.is_alive():
                     self._done_cv.wait(timeout = 1.0)
             finally:
                 self._urgent -= 1
