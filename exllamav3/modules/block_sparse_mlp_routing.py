@@ -328,6 +328,23 @@ def _routing_ds3_torch(bsz, cfg, y, params):
     return topk_indices, topk_weights.half()
 
 
+def routing_sigmoid_logit(bsz, cfg, y, params):
+    """Mistral 5 Flash selects by biased logits and weights by unbiased sigmoid."""
+    if cfg.gate_tensor_f32 is None:
+        cfg.gate_tensor_f32 = cfg.gate_tensor.float()
+    logits = torch.matmul(y.float(), cfg.gate_tensor_f32)
+    if params.get("activate_all_experts"):
+        ids = torch.arange(cfg.num_experts, device = logits.device).expand(bsz, -1).contiguous()
+    else:
+        keys = logits
+        if cfg.e_score_correction_bias is not None:
+            keys = keys + cfg.e_score_correction_bias.float()
+        ids = torch.topk(keys, cfg.num_experts_per_tok, dim = -1).indices
+    weights = logits.gather(-1, ids).sigmoid()
+    weights = weights / weights.sum(dim = -1, keepdim = True) * cfg.routed_scaling_factor
+    return ids, weights.half()
+
+
 def routing_dots(bsz, cfg, y, params):
 
     if bsz == 1:

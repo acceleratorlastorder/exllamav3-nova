@@ -38,7 +38,36 @@ The builder finds MSVC through Visual Studio Installer or an x64 developer shell
 
 Windows loads `.dll` files and Linux loads `.so` files from the same directory. Both builds can coexist. An unavailable helper triggers a warning and its ordinary fallback. A CUDA launch error still propagates. Restart the Python process after rebuilding.
 
-## Runtime
+## NemoChonk Flash 422B
+
+The text loader supports the native Mistral sublayer layout in the
+[Flash EXL3 checkpoint](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw).
+It reads the original files directly. The separate MXFP4 MTP drafter stays unloaded.
+For logit-space routing, the load-balancing bias changes which experts are selected.
+Their weights use the original sigmoid scores, as in the
+[Mistral reference](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/moe.py).
+
+Run the check from the repository root in an environment with the matching native extension.
+Start with the default environment, without the optional SM86 preset.
+
+```sh
+python -m nova.checks.check_flash "/path/to/flash-exl3" --cpu-experts 464 --threads 12 --context 16384
+```
+
+This loads the real model on GPU 0 with one sequence, an FP16 KV cache and FP32 recurrent
+state. It checks the expert split, runs two short prompts, and unloads the model. The first
+run may spend additional time compiling Triton kernels. The example targets 24 GiB VRAM
+and 128 GiB system memory. For TabbyAPI, the corresponding expert settings are
+`cpu_moe_split_experts: 464`, `cpu_moe_threads: 12` and `cpu_moe_pinned_arena: false`.
+
+The 36 routed layers keep 48 of 512 experts each on the GPU. When projection sizes
+vary within a layer, Nova uses static placement and computes offloaded experts on
+the CPU during both prefill and decode. Streaming and swapping require fixed-size
+slots. Without a routing profile, Nova looks for a group with matching projection
+sizes close to the layer average to retain the GPU fast path. Explicit profiles
+take precedence. The placement preserves all ten expert selections per token.
+
+## Runtime for the original NemoChonk checkpoint
 
 In a dedicated shell, run `source nova/sm86.env` in Bash or `& .\nova\sm86.ps1` in PowerShell before starting the Python inference process. The reference setup uses the 2.12 bpw EXL3 checkpoint, one sequence, 262144 context tokens, 270336 cache tokens, Q4/Q4 KV, FP32 recurrent state, 208 CPU experts per routed layer, 11 CPU worker threads and chunks of 32768 tokens. This is an example for one hardware configuration. Adjust the RAM and VRAM split to suit the host.
 

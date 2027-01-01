@@ -22,7 +22,7 @@ from ..util import profile_opt
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
-    routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sigmoid_logit, routing_sqrtsp, routing_sqrtsp_hash,
     _routing_buffers, _gate_t, _esb_h,
 )
 
@@ -596,6 +596,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             case "std": self.routing_fn = routing_std
             case "std_bias": self.routing_fn = routing_std_bias
             case "ds3": self.routing_fn = routing_ds3
+            case "sigmoid_logit": self.routing_fn = routing_sigmoid_logit
             case "dots": self.routing_fn = routing_dots
             case "sqrtsp": self.routing_fn = routing_sqrtsp
             case "sqrtsp_hash": self.routing_fn = routing_sqrtsp_hash

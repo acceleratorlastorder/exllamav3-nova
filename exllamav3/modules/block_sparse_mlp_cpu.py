@@ -669,7 +669,67 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a 
 _CPU_GATED_ACTS = ("silu", "gelu", "swiglu_oai", "swiglu_softcap")
 
 
+def _uniform_resident_order(layouts, resident):
+    """Keep a single bitrate per GPU projection when a large enough group exists.
+
+    Choose the group closest to the mean expert footprint, so counting experts
+    still approximates the intended VRAM split. Preserve checkpoint order on
+    each side and never override an explicit placement profile.
+    """
+    from collections import Counter
+
+    counts = Counter(layouts)
+    candidates = [layout for layout, size in counts.items() if size >= resident]
+    if not candidates:
+        return None
+    mean = sum(map(sum, layouts)) / len(layouts)
+    target = min(candidates, key = lambda layout: (abs(sum(layout) - mean), -counts[layout]))
+    chosen = [i for i, layout in enumerate(layouts) if layout == target][:resident]
+    keep = set(chosen)
+    return chosen + [i for i in range(len(layouts)) if i not in keep]
+
+
 class BlockSparseMLP_CPU:
+
+    def _mixed_expert_layouts(self):
+        """Return the packed sizes per projection for heterogeneous experts.
+        The worker handles a rate per matrix, but streamed prefill and in-place
+        slot exchanges assume one packed layout for the entire layer."""
+        stc = self.config.stc
+        def packed_bytes(linear):
+            key = linear.key + ".trellis"
+            return stc.get_tensor_meta(key, optional = False)[key]["n_bytes"]
+        groups = [self.ups, self.downs]
+        if self.gated:
+            groups.append(self.gates)
+        layouts = [tuple(map(packed_bytes, matrices)) for matrices in zip(*groups, strict = True)]
+        return layouts if len(set(layouts)) > 1 else None
+
+    def _cpu_projection_config(self, start, mixed):
+        """Only fixed-stride layers can copy packed experts from RAM to the GPU.
+        For mixed rates, keep the auxiliary tensors on the worker as well."""
+        stc = self.config.stc
+
+        def dims(linear):
+            key = linear.key + ".trellis"
+            k, n, width = stc.get_tensor_meta(key, optional = False)[key]["shape"]
+            return k * 16, n * 16, trellis_rate(width)
+
+        ud = dims(self.ups[start])
+        dd = dims(self.downs[start])
+        if mixed:
+            return ud[0], dd[1], None, None
+        gd = dims(self.gates[start]) if self.gated else None
+        # Deferred reads fill the individual tensors in place.
+        aux = {}
+        for proj, group in (("u", self.ups), ("d", self.downs), ("g", self.gates)):
+            if not group:
+                continue
+            for suffix in ("suh", "svh", "bias"):
+                tensors = [stc.get_tensor(l.key + "." + suffix, self.device, optional = suffix == "bias",
+                                          float2half = True) for l in group[start:]]
+                aux[f"{suffix}_{proj}"] = tensors if tensors[0] is not None else None
+        return ud[0], dd[1], dict(g = gd, u = ud, d = dd), aux
 
     def _cpu_incompatible(self, split: bool) -> str | None:
         """Why the CPU worker cannot take this layer's routed experts, as far as the module's own
@@ -1070,30 +1130,8 @@ class BlockSparseMLP_CPU:
         host = MoeCpuHost.for_config(self.config)
         self.cpu_host = host
         self.cpu_component = comp
-        def dims_of(l):
-            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
-            return (s[0] * 16, s[1] * 16, trellis_rate(s[2]))
-        gd = dims_of(self.gates[0]) if self.gated else None
-        ud = dims_of(self.ups[0])
-        dd = dims_of(self.downs[0])
-        hi, ho = ud[0], dd[1]
-
-        # Small per-expert tensors resident on the GPU for the streamed-prefill dequant path
-        # (lists, not stacks: the fetches may be deferred and fill in place)
-        def fetch_aux(ls, suffix, optional = False):
-            out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-                                  float2half = True) for l in ls]
-            return out if not optional or out[0] is not None else None
-        aux = dict(
-            suh_u = fetch_aux(self.ups, ".suh"), svh_u = fetch_aux(self.ups, ".svh"),
-            suh_d = fetch_aux(self.downs, ".suh"), svh_d = fetch_aux(self.downs, ".svh"),
-            bias_u = fetch_aux(self.ups, ".bias", True),
-            bias_d = fetch_aux(self.downs, ".bias", True),
-        )
-        if self.gated:
-            aux["suh_g"] = fetch_aux(self.gates, ".suh")
-            aux["svh_g"] = fetch_aux(self.gates, ".svh")
-            aux["bias_g"] = fetch_aux(self.gates, ".bias", True)
+        mixed = self._mixed_expert_layouts() is not None
+        hi, ho, proj_dims, aux = self._cpu_projection_config(0, mixed)
 
         self.cpu_layer_idx = host.register_layer(
             self.key,
@@ -1103,7 +1141,7 @@ class BlockSparseMLP_CPU:
             self.activation_fn_idx,
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
-            proj_dims = dict(g = gd, u = ud, d = dd),
+            proj_dims = proj_dims,
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
             act_limit2 = float(self.act_limit2 or 0.0),
@@ -1162,6 +1200,8 @@ class BlockSparseMLP_CPU:
         self._split_perm = None
         self._split_seeded = False
         self._split_saved_lists = (self.gates, self.ups, self.downs)
+        layouts = self._mixed_expert_layouts()
+        mixed = layouts is not None
         # Dynamic placement (default; EXL3_MOE_CPU_SWAP=0 disables): both the GPU's E - k
         # slots and the worker's k slots hold a CHANGING set of experts; a per-layer
         # router->slot map applied right after routing decides placement. A swap re-reads
@@ -1169,7 +1209,7 @@ class BlockSparseMLP_CPU:
         # place (all baked pointers stay valid), the demoted one into the worker's arena
         # via the install message (the child re-reads it from its own checkpoint handle)
         self._split_dynamic = os.environ.get("EXL3_MOE_CPU_SWAP", "1") != "0" \
-            and not self.tid2eid_key
+            and not self.tid2eid_key and not mixed
         # Promote-on-miss (EXL3_MOE_CPU_PROMOTE = spare slots per layer, default 4, 0 off): with
         # the pinned arena the parent moves experts between the GPU slots and the worker's arena
         # by DMA, so a routed expert the CPU had to compute can take a spare GPU slot for the
@@ -1198,20 +1238,24 @@ class BlockSparseMLP_CPU:
                 import json
                 counts = json.load(open(stats_path)).get(self.key)
                 if counts is None:
-                    print(f" !! {self.key}: no routing stats for layer, tail placement unpermuted")
+                    print(f" !! {self.key}: no routing stats for layer, using default placement")
             else:
                 if long_run:
                     counts = _expert_stats_load(self.config, self.num_experts, True).get(self.key)
                 if counts is None:
                     counts = _expert_stats_load(self.config, self.num_experts).get(self.key)
+        perm = None
         if counts is not None and len(counts) == self.num_experts:
             perm = sorted(range(self.num_experts), key = lambda e: -counts[e])
+            self._split_seeded = True
+        elif mixed and not self.tid2eid_key and plan is None:
+            perm = _uniform_resident_order(layouts, first)
+        if perm is not None:
             self._split_perm = perm
             if self.gated:
                 self.gates = [self.gates[e] for e in perm]
             self.ups = [self.ups[e] for e in perm]
             self.downs = [self.downs[e] for e in perm]
-            self._split_seeded = True
         if long_run:
             seed = [counts[e] for e in self._split_perm] if self._split_seeded else [0.0] * self.num_experts
             self._nova_profile = _RoutingProfile(seed)
@@ -1224,28 +1268,7 @@ class BlockSparseMLP_CPU:
         self.cpu_host = host
         self.cpu_component = comp
 
-        def dims_of(l):
-            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
-            return (s[0] * 16, s[1] * 16, trellis_rate(s[2]))
-        gd = dims_of(self.gates[first]) if self.gated else None
-        ud = dims_of(self.ups[first])
-        dd = dims_of(self.downs[first])
-        hi, ho = ud[0], dd[1]
-
-        def fetch_aux(ls, suffix, optional = False):
-            out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-                                  float2half = True) for l in ls[wfirst:]]
-            return out if not optional or out[0] is not None else None
-        aux = dict(
-            suh_u = fetch_aux(self.ups, ".suh"), svh_u = fetch_aux(self.ups, ".svh"),
-            suh_d = fetch_aux(self.downs, ".suh"), svh_d = fetch_aux(self.downs, ".svh"),
-            bias_u = fetch_aux(self.ups, ".bias", True),
-            bias_d = fetch_aux(self.downs, ".bias", True),
-        )
-        if self.gated:
-            aux["suh_g"] = fetch_aux(self.gates, ".suh")
-            aux["svh_g"] = fetch_aux(self.gates, ".svh")
-            aux["bias_g"] = fetch_aux(self.gates, ".bias", True)
+        hi, ho, proj_dims, aux = self._cpu_projection_config(wfirst, mixed)
 
         self.cpu_layer_idx = host.register_layer(
             self.key,
@@ -1255,7 +1278,7 @@ class BlockSparseMLP_CPU:
             self.activation_fn_idx,
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
-            proj_dims = dict(g = gd, u = ud, d = dd),
+            proj_dims = proj_dims,
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
             act_limit2 = float(self.act_limit2 or 0.0),
@@ -1281,6 +1304,7 @@ class BlockSparseMLP_CPU:
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"
               + (f", {spares} spare slots" if spares else "")
+              + (", mixed rates, CPU prefill" if mixed else "")
               + (", placement from saved profile" if getattr(self, "_split_seeded", False) else ""))
         return True
 

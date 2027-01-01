@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+from typing import TYPE_CHECKING
 from types import SimpleNamespace
 import os
 import json
@@ -36,6 +37,9 @@ from ..cache.recurrent_util import prepare_for_recurrence
 from ..tokenizer import Tokenizer, MMEmbedding
 from .nemochonk_mtp import NemoChonkMTPModel
 
+if TYPE_CHECKING:
+    from .mistral_large5 import MistralLarge5Config
+
 
 def parse_hybrid_layer_pattern(pattern: str) -> list[dict]:
     """Parse Mistral 5 / NemoChonk hybrid_layer_pattern into decoder block specs.
@@ -69,7 +73,7 @@ def parse_hybrid_layer_pattern(pattern: str) -> list[dict]:
 
 
 def nemochonk_block(
-    config: NemoChonkConfig,
+    config: NemoChonkConfig | MistralLarge5Config,
     key: str,
     layer_idx: int,
     mixer_type: str,
@@ -82,6 +86,15 @@ def nemochonk_block(
     Shared by the 3-stream Wide Residual trunk (single_stream=False) and the single-stream
     MTP draft head (single_stream=True).
     """
+    # Native Mistral weights index sublayers, with dense FFNs in their own
+    # sublayer and shortcut MoE projections stored alongside their mixer.
+    native = config.native_layout
+    mixer = f"{key}.attention" if native else f"{key}.mixer"
+    q, k, v, o = ("wq", "wk", "wv", "wo") if native else ("q_proj", "k_proj", "v_proj", "o_proj")
+    ffn_root = key
+    if native and ffn_type == "dense":
+        ffn_root = f"layers.{config.layer_specs[layer_idx]['ffn_sublayer_idx']}"
+    moe = key if native else f"{key}.ffn"
     attn_norm = RMSNorm(
         config = config,
         key = f"{key}.attention_norm",
@@ -90,6 +103,7 @@ def nemochonk_block(
     attn_hc = None if single_stream else WideResidual(
         config = config,
         key = f"{key}.attention_connection",
+        key_retention = f"{key}.attention_connection.writer.discount.retention_logit" if native else None,
         hc_mult = config.wide_residual_num_streams,
         max_forget = config.wide_residual_max_forget,
     )
@@ -97,7 +111,7 @@ def nemochonk_block(
     if mixer_type == "gdp":
         attn = GatedDeltaNet(
             config = config,
-            key = f"{key}.mixer",
+            key = mixer,
             layer_idx = layer_idx,
             hidden_size = config.hidden_size,
             k_head_dim = config.gdp_qk_head_dim,
@@ -108,22 +122,22 @@ def nemochonk_block(
             conv_kernel_size = config.gdp_conv_kernel_size,
             num_householder = config.gdp_num_householder,
             gate_lower_bound = config.gdp_decay_lower_bound,
-            key_a_log = "A_log",
-            key_dt_bias = "dt_bias",
+            key_a_log = "decay.A_log" if native else "A_log",
+            key_dt_bias = "decay.dt_bias" if native else "dt_bias",
             key_conv1d = "conv1d",
             key_conv1d_q = "q_conv1d",
             key_conv1d_k = "k_conv1d",
             key_conv1d_v = "v_conv1d",
-            key_q = "q_proj",
-            key_k = "k_proj",
-            key_v = "v_proj",
-            key_z = "o_gate_proj",
-            key_b = "beta_proj",
-            key_a = "decay_proj",
+            key_q = q,
+            key_k = k,
+            key_v = v,
+            key_z = "wo_gate" if native else "o_gate_proj",
+            key_b = "w_beta" if native else "beta_proj",
+            key_a = "w_decay" if native else "decay_proj",
             key_norm = "o_norm",
             norm_gate_first = True,
             norm_groups = config.gdp_n_v_heads,
-            key_o = "o_proj",
+            key_o = o,
             qmap = "block.attn",
             out_dtype = torch.float,
             select_hq_bits = 2,
@@ -136,7 +150,7 @@ def nemochonk_block(
         dsa_norm_eps = config.mtp_dsa_norm_eps if single_stream else config.dsa_norm_eps
         attn = Attention(
             config = config,
-            key = f"{key}.mixer",
+            key = mixer,
             layer_idx = layer_idx,
             hidden_size = config.hidden_size,
             head_dim = config.head_dim,
@@ -144,17 +158,22 @@ def nemochonk_block(
             num_kv_heads = config.num_kv_heads,
             rope_settings = None,
             sm_scale = None,
-            key_q = "q_proj",
-            key_k = "k_proj",
-            key_v = "v_proj",
-            key_o = "o_proj",
+            key_q = q,
+            key_k = k,
+            key_v = v,
+            key_o = o,
             qmap = "block.attn",
             out_dtype = torch.float,
             select_hq_bits = 2,
             qbits_key = qbits_key,
             qsa_indexer = DSAIndexer(
                 config = config,
-                key = f"{key}.mixer",
+                key = f"{mixer}.indexer" if native else mixer,
+                key_q_norm = "q_input_norm" if native else "indexer_q_input_norm",
+                key_wq_b = "wq_b" if native else "indexer_wq_b",
+                key_wk = "wk" if native else "indexer_wk",
+                key_k_norm = "k_norm" if native else "indexer_k_norm",
+                key_weights = "weights_proj" if native else "indexer_weights_proj",
                 hidden_size = config.hidden_size,
                 n_heads = dsa_n_heads,
                 head_dim = dsa_head_dim,
@@ -170,18 +189,19 @@ def nemochonk_block(
     if ffn_type == "dense":
         mlp_norm = RMSNorm(
             config = config,
-            key = f"{key}.ffn_norm",
+            key = f"{ffn_root}.ffn_norm",
             rms_norm_eps = config.rms_norm_eps,
         )
         mlp_hc = None if single_stream else WideResidual(
             config = config,
-            key = f"{key}.ffn_connection",
+            key = f"{ffn_root}.ffn_connection",
+            key_retention = f"{ffn_root}.ffn_connection.writer.discount.retention_logit" if native else None,
             hc_mult = config.wide_residual_num_streams,
             max_forget = config.wide_residual_max_forget,
         )
         mlp = MLP(
             config = config,
-            key = f"{key}.ffn",
+            key = f"{ffn_root}.ffn.ffn" if native else f"{key}.ffn",
             hidden_size = config.hidden_size,
             intermediate_size = config.intermediate_size,
             key_up = "w1",
@@ -205,6 +225,7 @@ def nemochonk_block(
         mlp_hc = None if single_stream else WideResidual(
             config = config,
             key = f"{key}.ffn_connection",
+            key_retention = f"{key}.ffn_connection.writer.discount.retention_logit" if native else None,
             hc_mult = config.wide_residual_num_streams,
             max_forget = config.wide_residual_max_forget,
         )
@@ -212,24 +233,24 @@ def nemochonk_block(
         if use_shortcut:
             alt_mlp_hc = None if single_stream else WideResidual(
                 config = config,
-                key = f"{key}.ffn.shortcut_moe_reader",
+                key = f"{moe}.shortcut_moe_reader",
                 hc_mult = config.wide_residual_num_streams,
                 use_write = False,
             )
             alt_mlp_norm = RMSNorm(
                 config = config,
-                key = f"{key}.ffn.shortcut_moe_pre_norm",
+                key = f"{moe}.shortcut_moe_pre_norm",
                 rms_norm_eps = config.rms_norm_eps,
             )
         shared_mlp = None
         if config.moe_num_shared_experts > 0:
             shared_mlp = MLP(
                 config = config,
-                key = f"{key}.ffn",
+                key = f"{key}.shared_experts" if native else moe,
                 hidden_size = config.hidden_size,
                 intermediate_size = config.moe_expert_hidden_dim * config.moe_num_shared_experts,
-                key_up = "shared_w1",
-                key_down = "shared_w2",
+                key_up = "w1" if native else "shared_w1",
+                key_down = "w2" if native else "shared_w2",
                 activation_fn = "clamped_relu2",
                 act_limit = config.squared_relu_tanh_clamp_scale,
                 qmap = "block.mlp",
@@ -240,7 +261,7 @@ def nemochonk_block(
         latent_norm = (
             RMSNorm(
                 config = config,
-                key = f"{key}.ffn.routed_expert_norm",
+                key = f"{moe}.routed_expert_norm",
                 rms_norm_eps = config.rms_norm_eps,
                 out_dtype = torch.half,
             )
@@ -248,7 +269,7 @@ def nemochonk_block(
         )
         mlp = BlockSparseMLP(
             config = config,
-            key = f"{key}.ffn",
+            key = moe,
             hidden_size = config.hidden_size,
             intermediate_size = config.moe_expert_hidden_dim,
             num_experts = config.moe_num_experts,
@@ -266,7 +287,7 @@ def nemochonk_block(
             key_e_score_bias = "router_biases",
             activation_fn = "clamped_relu2",
             act_limit = config.squared_relu_tanh_clamp_scale,
-            router_type = "ds3",
+            router_type = "sigmoid_logit" if config.moe_router_bias_space == "logit" else "ds3",
             routed_scaling_factor = config.moe_routed_scale,
             n_group = 1,
             topk_group = 1,
@@ -304,6 +325,8 @@ def nemochonk_block(
 
 class NemoChonkConfig(Config):
     arch_string = "NemoChonkForConditionalGeneration"
+    native_layout = False
+    moe_router_bias_space = "score"
 
     def __init__(
         self,
@@ -436,24 +459,25 @@ class NemoChonkModel(Model):
 
     def __init__(
         self,
-        config: NemoChonkConfig,
+        config: NemoChonkConfig | MistralLarge5Config,
         **kwargs,
     ):
         super().__init__(config, **kwargs)
-        lm = "model.language_model"
-        head = "lm_head"
+        prefix = "" if config.native_layout else "model.language_model."
+        embedding = "tok_embeddings" if config.native_layout else prefix + "embed_tokens"
+        head = "output" if config.native_layout else "lm_head"
 
         self.modules += [
             Embedding(
                 config = config,
-                key = f"{lm}.embed_tokens",
+                key = embedding,
                 vocab_size = config.vocab_size,
                 hidden_size = config.hidden_size,
                 out_dtype = torch.float,
             ),
             ExpandStreams(
                 config = config,
-                key = f"{lm}.wide_residual_expand",
+                key = prefix + "wide_residual_expand",
                 hc_mult = config.wide_residual_num_streams,
             ),
         ]
@@ -461,10 +485,11 @@ class NemoChonkModel(Model):
         self.first_block_idx = len(self.modules)
 
         for idx, spec in enumerate(config.layer_specs):
+            weight_idx = spec["mixer_sublayer_idx"] if config.native_layout else idx
             self.modules.append(
                 nemochonk_block(
                     config = config,
-                    key = f"{lm}.layers.{idx}",
+                    key = f"{prefix}layers.{weight_idx}",
                     layer_idx = idx,
                     mixer_type = spec["mixer_type"],
                     ffn_type = spec["ffn_type"],
@@ -474,18 +499,18 @@ class NemoChonkModel(Model):
 
         self.last_kv_module_idx = len(self.modules) - 1
 
-        head_alt_key = f"{lm}.embed_tokens" if config.tie_word_embeddings else None
+        head_alt_key = embedding if config.tie_word_embeddings else None
         self.modules += [
             WideResidual(
                 config = config,
-                key = f"{lm}.wide_residual_readout",
+                key = prefix + "wide_residual_readout",
                 hc_mult = config.wide_residual_num_streams,
                 use_write = False,
                 out_dtype = torch.float,
             ),
             RMSNorm(
                 config = config,
-                key = f"{lm}.norm",
+                key = prefix + "norm",
                 rms_norm_eps = config.rms_norm_eps,
                 out_dtype = torch.half,
             ),

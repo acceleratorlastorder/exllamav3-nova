@@ -52,6 +52,7 @@ from .muse_glimmer import MuseGlimmerTextModel
 from .muse_glimmer_assistant import MuseGlimmerAssistantModel
 from .nanbeige import NanbeigeModel
 from .nemochonk import NemoChonkModel
+from .mistral_large5 import MistralLarge5Model
 from .nemotronh import NemotronHModel, NemotronHOmniModel
 from .olmo3 import Olmo3Model
 from .olmohybrid import OlmoHybridModel
@@ -130,6 +131,7 @@ ARCHITECTURES = {
         Ministral3Model,
         MistralModel,
         Mistral3Model,
+        MistralLarge5Model,
         MixtralModel,
         MuseGlimmerTextModel,
         MuseGlimmerAssistantModel,
