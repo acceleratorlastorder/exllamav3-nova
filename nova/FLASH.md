@@ -2,7 +2,44 @@
 
 These presets target the native Mistral 5 text layout of the 1.75 bpw
 NemoChonk Flash 422B A24B EXL3 checkpoint. They use ExLlamaV3's existing CPU
-worker and CUDA extension. There is no conversion or kernel rebuild.
+worker and CUDA extension. Turbo also uses Nova's SM86 companion libraries.
+All three presets read the original checkpoint.
+
+## Turbo on the RTX 3090
+
+Use the same memory budget and clean shell described below. Build the
+companion libraries once, or rebuild after updating their sources. The
+installed ExLlamaV3 extension can stay in place.
+
+```sh
+python nova/build.py --check
+python -m nova.checks.check_flash "/path/to/flash-exl3" --turbo-3090 --benchmark
+```
+
+In a Python host, call `configure_3090(turbo=True)` before importing
+ExLlamaV3 and use the adaptive model and generator settings below. To
+return to the previous preset, start a fresh process with `--adaptive-3090`.
+
+* Each streamed prefill chunk uses a transfer cutoff based on the number
+  of rows reaching that layer. Existing GPU residents stay on the GPU.
+  Below 1,536 rows, the worker transfers other experts with six or more
+  assignments. The cutoffs rise to 10, 12 and 16 at 1,536, 3,072 and 6,144
+  rows respectively. The CPU handles the remaining experts. The thresholds
+  were tuned with a Ryzen 5950X and a PCIe 4.0 x16 link.
+* The router projects prompts in FP32 and uses the existing FP32-output
+  GEMV for one row. One warp ranks 512 biased logits and normalizes the
+  ten unbiased sigmoid scores. Exact ties favor the lower router index.
+  The ragged scatter kernel applies the routing weights to
+  FP32 expert outputs and accumulates directly into the destination.
+* On single-token decode the shortcut reader produces the attention and
+  router inputs together. The CPU worker starts its experts before GPU
+  attention runs. The shared MLP still reads the updated residual. After
+  one warm-up, CUDA graphs replay routing, GPU experts and the final
+  projection. Attention, the shared MLP, CPU handoff and expert placement
+  remain live. Setting `EXL3_GRAPHS=0` disables the new graph replay.
+* Missing companion libraries produce a warning and the affected operations
+  use the existing paths. A failed CUDA launch raises an error. Check the
+  layer and graph counts printed by the benchmark.
 
 ## Adaptive expert placement
 
@@ -43,7 +80,7 @@ preset.
 For a Python host, call `configure_3090(adaptive=True)` before importing
 ExLlamaV3. Use `moe_cpu_split=484` and 8,192-token chunks for both model
 loading and generation. Keep the remaining settings from the static
-example below. Both presets leave the separate MTP drafter unloaded.
+example below. All presets leave the separate MTP drafter unloaded.
 Omit `--benchmark` for two short known-answer checks and automatic unload.
 
 ## Static expert placement
@@ -196,3 +233,46 @@ reused exactly 256 tokens and returned the new value correctly.
 |---:|---:|---:|---:|---:|
 | 4,096 | 44 | 797.01 | 12.46 | 5.25 s |
 | 8,192 | 61 | 1,116.00 | 12.71 | 7.48 s |
+
+### Turbo measurements
+
+The Windows launcher used the same 3090, checkpoint, 16K context,
+14 workers, prompts, warm-up and greedy output lengths as the adaptive
+benchmark. All five timed requests had zero cached tokens. Graphs ran on
+all 36 MoE layers. Load time was 77.3 seconds and peak allocated CUDA
+memory was 19.37 GiB. System-wide GPU use was higher, with about 1.2 GiB
+free sampled at the end of inference.
+
+| Inventory input | Output | Prefill t/s | Generation t/s | First token |
+|---:|---:|---:|---:|---:|
+| 512 | 128 | 313.00 | 20.39 | 1.70 s |
+| 2,048 | 16 | 808.91 | 15.11 | 2.59 s |
+| 4,096 | 64 | 1,057.81 | 17.70 | 3.93 s |
+| 8,192 | 64 | 1,363.52 | 17.56 | 6.07 s |
+
+Compared with adaptive, generation improved by 31% at 512 tokens and
+30% at 8,192. Short prefill was within run-to-run variation. The longer
+prompts improved by 10–12% on prefill. The 2,048-token job generated
+only 16 tokens, so its generation rate is particularly sensitive to
+startup costs. Both known answers passed. The two short completions
+and the 2,048-token completion matched the adaptive run. The two longer
+completions differed. One short completion also varied between runs.
+These checks do not establish quality equivalence.
+
+In a separate validation run, graph replay matched the uncaptured
+router IDs, weights and input projections on all 252 comparisons
+(seven decode steps across 36 layers). The largest absolute difference
+in the projected layer output was about 7.45e-9. After further
+requests, the placement map, packed expert weights and scales agreed
+with host copies for all 1,008 GPU slots.
+
+The Python checks used the same two source excerpts from `3967e484`.
+Both uncached requests returned the exact tag. Output lengths varied
+because these jobs stopped at EOS. A subsequent pair of 512-token
+requests also returned the correct values before and after the tag
+changed, with 256 tokens reused on the second request.
+
+| Python input | Output | Prefill t/s | Generation t/s | First token |
+|---:|---:|---:|---:|---:|
+| 4,096 | 40 | 889.77 | 16.63 | 4.70 s |
+| 8,192 | 51 | 1,226.61 | 16.73 | 6.76 s |

@@ -1,10 +1,104 @@
 """Flash expert caching and groups for the existing fixed-layout CUDA kernels."""
 
+import ctypes
 import os
 from copy import copy
+from functools import cache
 from itertools import groupby
 
 import torch
+
+from .nova_native import bind
+from ..ext import exllamav3_ext as ext
+
+
+_gemv = os.environ.get("EXL3_NOVA_FLASH_GEMV") == "1"
+
+
+@cache
+def _route_kernel():
+    ptr = ctypes.c_void_p
+    return bind("flash_route", "nova_flash_route", [ptr, ctypes.c_int, ptr, ptr, ptr, ptr, ctypes.c_float])
+
+
+@cache
+def _scatter_kernel():
+    ptr = ctypes.c_void_p
+    return bind("flash_route", "nova_flash_scatter", [ptr, ctypes.c_int, ctypes.c_int] + [ptr] * 6)
+
+
+def scatter(tokens, weights, meta, down, out):
+    """Accumulate an unpadded Flash down projection using the gather metadata."""
+    if (not down.is_cuda or torch.version.hip is not None or torch.are_deterministic_algorithms_enabled()
+            or down.dtype != torch.float or down.ndim != 2 or down.shape[1] != 1536
+            or not down.is_contiguous() or down.data_ptr() % 16 or not 1 <= down.shape[0] <= 1048576
+            or out.ndim != 2 or not out.shape[0] or out.shape[1] != 1536 or out.dtype != torch.float
+            or tokens.ndim != 1 or not tokens.numel() or tokens.dtype != torch.long or weights.dtype != torch.half
+            or tokens.shape != weights.shape or meta.ndim != 2 or meta.dtype != torch.long
+            or meta.shape[0] != 12 or meta.stride(1) != 1 or not 1 <= meta.shape[1] <= 32
+            or meta.device != down.device or any(t.device != down.device or not t.is_contiguous()
+                                                 for t in (tokens, weights, out))
+            or torch.cuda.get_device_capability(down.device) != (8, 6)):
+        return False
+    fn = _scatter_kernel()
+    if fn is None:
+        return False
+    base = meta.data_ptr()
+    stride = meta.stride(0) * meta.element_size()
+    with torch.cuda.device(down.device):
+        status = fn(torch.cuda.current_stream(down.device).cuda_stream, down.shape[0], meta.shape[1],
+                    tokens.data_ptr(), weights.data_ptr(), base + stride, base + 2 * stride,
+                    down.data_ptr(), out.data_ptr())
+    if status:
+        raise RuntimeError(f"Nova Flash scatter launch failed ({status})")
+    return True
+
+
+def route(rows, cfg, y):
+    """Keep router logits in fp32. Fuse bias, selection, sigmoid and normalization."""
+    bias, gate = cfg.e_score_correction_bias, cfg.gate_tensor
+    if (not y.is_cuda or torch.version.hip is not None or y.dtype != torch.half
+            or not 1 <= rows <= 1048576 or y.shape != (rows, 5632) or not y.is_contiguous()
+            or gate.dtype != torch.half or gate.shape != (5632, 512) or gate.device != y.device
+            or cfg.num_experts != 512 or cfg.num_experts_per_tok != 10 or cfg.routed_scaling_factor is None
+            or bias is None or bias.device != y.device or bias.dtype != torch.float
+            or bias.numel() != 512 or not bias.is_contiguous()
+            or torch.are_deterministic_algorithms_enabled() or torch.is_autocast_enabled()
+            or torch.cuda.get_device_capability(y.device) != (8, 6)):
+        return None
+    fn = _route_kernel()
+    if fn is None:
+        return None
+    if rows == 1:
+        if cfg.router_logits_f32_bsz1 is None:
+            cfg.router_logits_f32_bsz1 = torch.empty((1, 512), device = y.device, dtype = torch.float)
+        logits = cfg.router_logits_f32_bsz1
+        ids, weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+        if any(t is None or t.device != y.device or t.shape != (1, cols) or t.dtype != dtype
+               or not t.is_contiguous() for t, cols, dtype in
+               ((logits, 512, torch.float), (ids, 10, torch.long), (weights, 10, torch.half))):
+            return None
+    else:
+        logits = torch.empty((rows, 512), device = y.device, dtype = torch.float)
+        ids = torch.empty((rows, 10), device = y.device, dtype = torch.long)
+        weights = torch.empty((rows, 10), device = y.device, dtype = torch.half)
+    if _gemv and rows == 1 and y.data_ptr() % 4 == 0:
+        if cfg.gate_tensor_t is None:
+            cfg.gate_tensor_t = gate.T.contiguous()
+        if (cfg.gate_tensor_t.shape != (512, 5632) or cfg.gate_tensor_t.dtype != torch.half
+                or cfg.gate_tensor_t.device != y.device or not cfg.gate_tensor_t.is_contiguous()):
+            return None
+        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+    else:
+        if cfg.gate_tensor_f32 is None:
+            cfg.gate_tensor_f32 = gate.float()
+        torch.mm(y.float(), cfg.gate_tensor_f32, out = logits)
+    with torch.cuda.device(y.device):
+        status = fn(torch.cuda.current_stream(y.device).cuda_stream, rows, logits.data_ptr(), bias.data_ptr(),
+                    ids.data_ptr(), weights.data_ptr(), cfg.routed_scaling_factor)
+    if status:
+        raise RuntimeError(f"Nova Flash router launch failed ({status})")
+    return ids, weights
 
 
 class PromptCache:

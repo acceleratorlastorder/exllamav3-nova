@@ -1,0 +1,161 @@
+"""Numerics for the optional SM86 Flash companions."""
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.modules import block_sparse_mlp_routing as routing, nova_flash as flash
+from exllamav3.modules import nova_flash_decode as fd
+
+
+@pytest.fixture
+def sm86(device):
+    if torch.version.hip is not None or torch.cuda.get_device_capability(device) != (8, 6):
+        pytest.skip("Requires SM86")
+    return device
+
+
+def _cfg(device, gen):
+    return SimpleNamespace(
+        num_experts = 512, num_experts_per_tok = 10, routed_scaling_factor = 3.16,
+        gate_tensor = torch.randn((5632, 512), device = device, generator = gen, dtype = torch.half) * 0.01,
+        gate_tensor_f32 = None, gate_tensor_t = None, router_logits_f32_bsz1 = None,
+        selected_experts_bsz1 = torch.empty((1, 10), device = device, dtype = torch.long),
+        routing_weights_bsz1 = torch.empty((1, 10), device = device, dtype = torch.half),
+        e_score_correction_bias = torch.randn(512, device = device, generator = gen),
+    )
+
+
+@pytest.mark.parametrize("rows, gemv", [(1, True), (1, False), (7, False), (128, False)])
+def test_logit_bias_only_affects_selection(sm86, monkeypatch, rows, gemv):
+    if flash._route_kernel() is None:
+        pytest.skip("Build flash_route first")
+    gen = torch.Generator(device = sm86).manual_seed(411)
+    cfg = _cfg(sm86, gen)
+    x = torch.randn((rows, 5632), device = sm86, generator = gen, dtype = torch.half)
+    cfg.e_score_correction_bias[400] = 100
+    monkeypatch.setattr(routing, "_flash_route", False)
+    ids, weights = routing.routing_sigmoid_logit(rows, cfg, x, {})
+    monkeypatch.setattr(flash, "_gemv", gemv)
+    actual, w = flash.route(rows, cfg, x)
+    assert torch.equal(actual, ids) and (actual[:, 0] == 400).all()
+    torch.testing.assert_close(w, weights, rtol = 0.002, atol = 0.0002)
+
+
+def test_ties_and_fallbacks(sm86, monkeypatch):
+    if flash._route_kernel() is None:
+        pytest.skip("Build flash_route first")
+    cfg = _cfg(sm86, torch.Generator(device = sm86).manual_seed(219))
+    cfg.e_score_correction_bias.zero_()
+    x = torch.zeros((1, 5632), device = sm86, dtype = torch.half)
+    ids, weights = flash.route(1, cfg, x)
+    assert ids.tolist() == [list(range(10))]
+    assert weights.float().sum().item() == pytest.approx(3.16, abs = 0.002)
+    monkeypatch.setattr(routing, "_flash_route", True)
+    all_ids, _ = routing.routing_sigmoid_logit(1, cfg, x, {"activate_all_experts": True})
+    assert all_ids.shape == (1, 512)
+    assert flash.route(1, cfg, x.float()) is None
+    assert flash.route(1, cfg, x[:, :-1]) is None
+    with monkeypatch.context() as context:
+        context.setattr(cfg, "selected_experts_bsz1", ids[:, :-1])
+        assert flash.route(1, cfg, x) is None
+    with monkeypatch.context() as context:
+        context.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        assert flash.route(1, cfg, x) is None
+    monkeypatch.setattr(flash, "_route_kernel", lambda: None)
+    assert flash.route(1, cfg, x) is None
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("fail", [False, True])
+def test_cpu_issue_before_attention_and_collect_on_failure(fail):
+    log = []
+    plan = fd._Plan(torch.empty(1), 0)
+    graph = lambda tag: SimpleNamespace(replay = lambda: log.append(tag))
+    plan.route, plan.experts, plan.project = (graph(s) for s in ("route", "experts", "project"))
+    plan.latent, plan.selected, plan.weights = object(), object(), object()
+    plan.partial = torch.tensor([2.])
+    plan.out = torch.tensor([5.])
+
+    def submit(*args):
+        assert args == (plan.latent, 1, plan.selected, plan.weights)
+        log.append("submit")
+        return None, "pending"
+
+    def attention():
+        log.append("attention")
+        if fail:
+            raise RuntimeError("attention failed")
+
+    def collect(out, partial, pending, shape):
+        assert pending == "pending" and partial is None and shape == out.shape
+        log.append("collect")
+        return out + 1
+
+    def shared(x, params):
+        assert x is plan.post
+        log.append("shared")
+        return torch.tensor([7.])
+
+    m = SimpleNamespace(cpu_split_submit = submit, cpu_split_combine = collect,
+                        shared_experts = SimpleNamespace(forward = shared),
+                        _flash_cache = SimpleNamespace(refresh = 1, after_resident = lambda *_: log.append("refresh")))
+    if fail:
+        with pytest.raises(RuntimeError, match = "attention failed"):
+            plan.run(m, attention, {})
+        assert log == ["route", "submit", "attention", "collect"]
+    else:
+        assert plan.run(m, attention, {}).item() == 12
+        assert plan.partial.item() == 3
+        assert log == ["route", "submit", "attention", "experts", "shared", "refresh", "collect", "project"]
+
+
+def test_scatter_strided_metadata_and_repeated_destinations(sm86):
+    if flash._scatter_kernel() is None:
+        pytest.skip("Build flash_route first")
+    gen = torch.Generator(device = sm86).manual_seed(271)
+    meta = torch.zeros((12, 8), device = sm86, dtype = torch.long)[:, :3]
+    meta[1:3] = torch.tensor([[6, 0, 4], [1, 3, 2]], device = sm86)
+    positions = torch.tensor([6, 0, 1, 2, 4, 5], device = sm86)
+    ids = torch.tensor([0, 1, 2, 3, 0, 2, 0], device = sm86)
+    weights = torch.randn(7, generator = gen, device = sm86, dtype = torch.half)
+    down = torch.randn((6, 1536), generator = gen, device = sm86)
+    out = torch.randn((4, 1536), generator = gen, device = sm86)
+    expected = out.clone()
+    expected.index_add_(0, ids[positions], down * weights[positions, None].float())
+    assert flash.scatter(ids, weights, meta, down, out)
+    torch.testing.assert_close(out, expected)
+    assert not flash.scatter(ids.int(), weights, meta, down, out)
+    assert not flash.scatter(ids, weights, meta, down.half(), out)
+
+
+def test_flash_shortcut_read_and_updates(sm86):
+    if fd._kernels() is None:
+        pytest.skip("Build flash_residual first")
+    read, update, write = fd._kernels()
+    gen = torch.Generator(device = sm86).manual_seed(417)
+    rand = lambda *shape: torch.randn(*shape, generator = gen, device = sm86)
+    x = rand(1, 1, 3, 5632)
+    a, b, c, w, g = (rand(1, 1, 3, 1) for _ in range(5))
+    u, v, t = (rand(5632).bfloat16() for _ in range(3))
+    y = rand(1, 1, 5632)
+    pre, z, post = (torch.empty_like(y, dtype = torch.half) for _ in range(3))
+    stream = torch.cuda.current_stream(sm86).cuda_stream
+    eps = 1e-5
+
+    def norm(coef, weight):
+        inp = (x * coef).sum(dim = 2).view(1, 5632)
+        out = torch.empty_like(inp, dtype = torch.half)
+        ext.rms_norm(inp, weight, out, eps, 0., 1., False, False, 1)
+        return out.view_as(y)
+
+    assert not read(stream, x.data_ptr(), a.data_ptr(), u.data_ptr(), z.data_ptr(), eps,
+                    b.data_ptr(), v.data_ptr(), pre.data_ptr())
+    assert torch.equal(z, norm(a, u)) and torch.equal(pre, norm(b, v))
+    ref = x * g + w * y.unsqueeze(2)
+    assert not update(stream, x.data_ptr(), y.data_ptr(), w.data_ptr(), g.data_ptr(),
+                      c.data_ptr(), t.data_ptr(), post.data_ptr(), eps)
+    assert torch.equal(x, ref) and torch.equal(post, norm(c, t))
+    assert not write(stream, x.data_ptr(), y.data_ptr(), w.data_ptr(), g.data_ptr())
+    assert torch.equal(x, ref * g + w * y.unsqueeze(2))

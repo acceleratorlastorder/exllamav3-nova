@@ -351,7 +351,7 @@ class MLP(Module):
             case "clamped_relu2":
                 c = float(act_limit) if act_limit else 16.0
                 self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
-                if (c == 16.0 and type(config).__name__ == "NemoChonkConfig" and
+                if (c == 16.0 and type(config).__name__ in ("NemoChonkConfig", "MistralLarge5Config") and
                     os.environ.get("EXL3_NEMO_SQUARE", "0") == "1" and
                     torch.cuda.is_available() and torch.cuda.get_device_capability() == (8,6)):
                     from .nemo_square import fused

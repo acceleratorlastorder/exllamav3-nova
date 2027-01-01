@@ -1216,6 +1216,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     @override
     def unload(self):
         self._nova_verify_cache = None
+        self._flash_decode = None
         self._flash_groups = None
         self.cpu_unload()
         self.bc = None

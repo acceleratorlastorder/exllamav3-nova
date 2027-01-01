@@ -4,6 +4,17 @@ from __future__ import annotations
 from collections import defaultdict
 
 
+def flash_stream_threshold(rows, default):
+    """Keep more low-count experts on the 5950X as a prefill chunk grows."""
+    if rows < 1536:
+        return default
+    if rows < 3072:
+        return 10
+    if rows < 6144:
+        return 12
+    return 16
+
+
 def packed_sizes(pd):
     def size(name):
         if not pd.get(name):

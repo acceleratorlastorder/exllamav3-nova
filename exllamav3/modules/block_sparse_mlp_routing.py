@@ -17,6 +17,7 @@ from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 ROUTING_CACHE_ROWS = 128
 _nova_router = os.environ.get("EXL3_NOVA_ROUTER") == "1"
 _nova_prefill_gate = os.environ.get("EXL3_NOVA_PREFILL_GATE") == "1"
+_flash_route = os.environ.get("EXL3_NOVA_FLASH_ROUTE") == "1"
 
 # Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
 # instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
@@ -330,6 +331,12 @@ def _routing_ds3_torch(bsz, cfg, y, params):
 
 def routing_sigmoid_logit(bsz, cfg, y, params):
     """Mistral 5 Flash selects by biased logits and weights by unbiased sigmoid."""
+    if _flash_route and y.is_cuda and not (params.get("activate_all_experts") or params.get("autosplit_measure")
+                                          or "backend" in params or "capture" in params or "capture_sens" in params):
+        from .nova_flash import route
+        result = route(bsz, cfg, y)
+        if result is not None:
+            return result
     if cfg.gate_tensor_f32 is None:
         cfg.gate_tensor_f32 = cfg.gate_tensor.float()
     logits = torch.matmul(y.float(), cfg.gate_tensor_f32)

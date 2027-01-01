@@ -1160,6 +1160,10 @@ class MoeCpuHost:
             os.environ.get("EXL3_NOVA_PREFILL") == "1" and comp == "text"
             and type(config).__name__ == "NemoChonkConfig" and not TUNING.stream_t_explicit
         )
+        self.flash_tune = (
+            os.environ.get("EXL3_NOVA_FLASH_TUNE") == "1" and comp == "text"
+            and type(config).__name__ == "MistralLarge5Config"
+        )
         self.stream_min_rows = TUNING.stream_min_rows
         self.batch_experts = TUNING.batch_experts
         self.wseq = 0
@@ -1940,6 +1944,10 @@ class MoeCpuHost:
             getattr(self, "nova_prefill", False) and self.pinned and torch.version.hip is None
             and torch.cuda.get_device_capability(device) == (8, 6)
         )
+        st["flash_tune"] = (
+            getattr(self, "flash_tune", False) and self.pinned and torch.version.hip is None
+            and torch.cuda.get_device_capability(device) == (8, 6)
+        )
         if TUNING.stream_t_explicit:
             st["stream_t"] = self.stream_t
         else:
@@ -2312,6 +2320,9 @@ class MoeCpuHost:
             threshold = st["stream_t"]
             if st.get("nova_prefill") and not torch.are_deterministic_algorithms_enabled():
                 threshold = stream_threshold(rows, threshold)
+            elif st.get("flash_tune") and "variants" in spec and not torch.are_deterministic_algorithms_enabled():
+                from .moe_mixed import flash_stream_threshold
+                threshold = flash_stream_threshold(rows, threshold)
             streamed = [e for e in range(E) if counts_h[e] >= threshold]
             total_cpu = sum(counts_h)
             n_str = sum(counts_h[e] for e in streamed)

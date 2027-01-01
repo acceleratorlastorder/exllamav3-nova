@@ -90,6 +90,22 @@ def test_flash_preset():
         assert os.environ["EXL3_NOVA_FLASH_HOT"] == "28"
         assert os.environ["EXL3_NOVA_FLASH_REFRESH"] == "10"
         assert os.environ["EXL3_NOVA_INLINE_CHECKPOINT"] == "1"
+        assert not any(key in os.environ for key in ("EXL3_NOVA_FLASH_TUNE", "EXL3_NOVA_FLASH_ROUTE"))
+
+    with patch.dict(os.environ, {}, clear = True):
+        configure_3090(turbo = True)
+        assert os.environ["EXL3_MOE_STREAM_T"] == "6"
+        assert os.environ["EXL3_NOVA_FLASH_HOT"] == "28"
+        for key in ("STREAM", "RESIDENT", "TUNE", "ROUTE", "GEMV", "ROWS", "DECODE"):
+            assert os.environ["EXL3_NOVA_FLASH_" + key] == "1"
+
+
+@pytest.mark.parametrize("rows, cutoff", [(1, 6), (511, 6), (1535, 6), (1536, 10), (2047, 10),
+                                         (3072, 12), (4095, 12), (6144, 16), (8191, 16)])
+def test_flash_stream_threshold(rows, cutoff):
+    from exllamav3.model.moe_mixed import flash_stream_threshold
+    assert flash_stream_threshold(rows, 6) == cutoff
+    assert flash_stream_threshold(511, 5) == 5
 
 
 @pytest.mark.parametrize("resident, groups", [(1, 4), (4, 2), (7, 1)])

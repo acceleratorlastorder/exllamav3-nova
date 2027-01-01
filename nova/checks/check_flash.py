@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 
-def configure_3090(adaptive = False):
+def configure_3090(adaptive = False, turbo = False):
     # The worker reads these at import time. Keep changes local to this process.
     os.environ.update(
         EXL3_NOVA_FLASH_STREAM = "1",
@@ -19,7 +19,7 @@ def configure_3090(adaptive = False):
         EXL3_MOE_CPU_WSLOT_MB = "48",
         EXL3_MOE_RECON_PAD = "1.5",
     )
-    if adaptive:
+    if adaptive or turbo:
         os.environ.setdefault("EXL3_NOVA_FLASH_REFRESH", "10")
         os.environ.update(
             EXL3_NOVA_FLASH_RESIDENT = "1",
@@ -31,6 +31,15 @@ def configure_3090(adaptive = False):
             EXL3_MOE_RECON_PAD = "1.75",
             EXL3_MOE_PREFILL_OVERLAP = "1",
             EXL3_MOE_RECON_FOLDED = "1",
+        )
+    if turbo:
+        os.environ.update(
+            EXL3_NOVA_FLASH_ROUTE = "1",
+            EXL3_NOVA_FLASH_GEMV = "1",
+            EXL3_NOVA_FLASH_DECODE = "1",
+            EXL3_NOVA_FLASH_ROWS = "1",
+            EXL3_NOVA_FLASH_TUNE = "1",
+            EXL3_NEMO_SQUARE = "1",
         )
 
 
@@ -50,6 +59,8 @@ def main():
                          help = "Use grouped Flash streaming, pinned arena and the Ryzen 5950X preset")
     presets.add_argument("--adaptive-3090", action = "store_true",
                          help = "Keep a GPU expert cache populated by prompt routing. Uses additional host RAM")
+    presets.add_argument("--turbo-3090", action = "store_true",
+                         help = "Use adaptive caching, SM86 Flash kernels and chunk-dependent streaming")
     parser.add_argument("--cpu-experts", type = int)
     parser.add_argument("--threads", type = int)
     parser.add_argument("--chunk", type = int)
@@ -60,9 +71,10 @@ def main():
     modes.add_argument("--save-placement", type = Path, help = "Write a new mask using the warm-up or --calibration")
     parser.add_argument("--calibration", type = Path, help = "UTF-8 sample for --save-placement")
     args = parser.parse_args()
+    args.adaptive_3090 = args.adaptive_3090 or args.turbo_3090
     tuned = args.fast_3090 or args.adaptive_3090
     if tuned:
-        configure_3090(args.adaptive_3090)
+        configure_3090(args.adaptive_3090, args.turbo_3090)
     if args.cpu_experts is None:
         args.cpu_experts = 484 if args.adaptive_3090 else (480 if args.fast_3090 else 464)
     if args.threads is None:
@@ -139,6 +151,10 @@ def main():
                 calibrate(generator, layers, ids, args.save_placement)
             if args.benchmark:
                 benchmark(generator, tokenizer)
+                if args.turbo_3090:
+                    plans = [m._flash_decode[1] for m in layers if getattr(m, "_flash_decode", None)]
+                    print(f"Flash shortcut active on {sum(p is not None for p in plans)}/{len(layers)} layers, "
+                          f"{sum(p is not None and p.ready for p in plans)} using CUDA graphs", flush = True)
                 if args.adaptive_3090:
                     fills = sum(m._flash_cache.fills for m in layers)
                     if not fills:

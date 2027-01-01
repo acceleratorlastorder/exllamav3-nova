@@ -8,7 +8,7 @@ Python retains the upstream version so that the matching 1.7.6 native extension 
 
 ## Build and test
 
-The eight companion kernels build on Linux and native Windows. Both use the CUDA toolkit, PyTorch headers and the same SM86 sources. For inference, use this checkout with a matching ExLlamaV3 1.7.6 extension. A matching upstream wheel works for the companion kernels. Experiments inside the main extension require a [private build](#optional-avx2-expert-kernel-on-linux). The Nova AVX2, worker scheduling and handoff experiments remain Linux-specific.
+The companion kernels use the same SM86 sources, CUDA toolkit and PyTorch headers on Linux and native Windows. For inference, use this checkout with a matching ExLlamaV3 1.7.6 extension. A matching upstream wheel works for the companion kernels. Experiments inside the main extension require a [private build](#optional-avx2-expert-kernel-on-linux). The Nova AVX2, worker scheduling and handoff experiments remain Linux-specific.
 
 ### Linux
 
@@ -67,12 +67,15 @@ path. Explicit profiles take precedence. The placement preserves all ten expert
 selections per token.
 
 For the [Flash RTX 3090 presets and measurements](FLASH.md), start with a clean
-shell and the same native extension. Both use pinned host memory. The adaptive
-preset chooses GPU experts from the prompt, uses 8,192-token chunks and keeps
-backing copies in RAM. The static preset uses 4,096-token chunks and supports
-offline calibration. Run one command at a time.
+shell and the same native extension. All three presets use pinned host memory.
+The adaptive and turbo presets choose GPU experts from the prompt, use
+8,192-token chunks and keep backing copies in RAM. Turbo adds SM86 kernels
+and overlaps CPU experts with attention. Build the companion libraries first
+for this preset. The static preset uses 4,096-token chunks and supports offline
+calibration. Run one command at a time.
 
 ```sh
+python -m nova.checks.check_flash "/path/to/flash-exl3" --turbo-3090 --benchmark
 python -m nova.checks.check_flash "/path/to/flash-exl3" --adaptive-3090 --benchmark
 python -m nova.checks.check_flash "/path/to/flash-exl3" --fast-3090 --benchmark
 ```

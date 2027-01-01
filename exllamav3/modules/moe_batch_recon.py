@@ -37,6 +37,7 @@ RECON_MB = max(1, int(os.environ.get("EXL3_MOE_RECON_MB", 256)))
 # Folded reconstruct (suh / Hadamard / svh applied to the dequantized weights, the dense
 # Linear prefill formulation) vs Hadamards on the activation slabs. Default on
 RECON_FOLDED = os.environ.get("EXL3_MOE_RECON_FOLDED", "1") != "0"
+_flash_scatter = os.environ.get("EXL3_NOVA_FLASH_ROWS") == "1"
 # The batched tier takes every expert up to the padded-rows budget (RECON_ROWS): its one-launch
 # reconstruct and the library GEMM over the slab beat the per-expert reconstruct path (one
 # dequant + three GEMMs + a gather and a scatter per expert) at every row count, large experts
@@ -506,6 +507,11 @@ class BatchReconLayer:
             return
         d = torch.empty((R, nd), dtype = torch.float, device = dev)
         ext.hgemm_ragged(u, Wd, d, counts)
+        if (_flash_scatter and not DETERMINISTIC and not self.gated
+                and nd == ku == 1536 and kd == nu == 7168):
+            from .nova_flash import scatter
+            if scatter(tok_ext, w_ext, meta, d, out_ext):
+                return
         cnt = meta[2]
         first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
         src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
