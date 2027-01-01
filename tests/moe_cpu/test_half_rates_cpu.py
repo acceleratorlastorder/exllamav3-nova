@@ -76,10 +76,11 @@ def test_cpu_kernel_matches_gpu_reference(device, K):
 
 
 @pytest.mark.nogpu
-@pytest.mark.cpu_flags("avx2")
 def test_cpu_tiers_agree():
     """The integer tiers (AVX2, AVX-512 BW / VNNI / VBMI) are bit-identical, the scalar tier (fp32 activations)
     agrees to the int8 rounding. Each tier runs in its own process: the ISA cap is read once"""
+    # run_per_tier queries the native extension, including on Windows where
+    # the /proc/cpuinfo marker would skip every AVX2 host.
     outs = run_per_tier(cpu_outputs, env = {"EXL3_MOE_CPU_SWIZZLE": "1", "EXL3_MOE_CPU_FRACTIONAL_SWIZZLE": "1"})
     tiers = [t for t in INT8_TIERS if t in outs]
     if not tiers:
