@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import torch
 from ..ext import exllamav3_ext as ext
+from ..util.backend import MOE_BATCH_RECON
 
 # Kernel-fused issue/collect for decode-size split jobs (EXL3_MOE_SPLIT_FUSED=0 restores the
 # cudaMemcpyAsync path for A/B testing)
@@ -705,6 +706,12 @@ class BlockSparseMLP_CPU:
         layouts = [tuple(map(packed_bytes, matrices)) for matrices in zip(*groups, strict = True)]
         return layouts if len(set(layouts)) > 1 else None
 
+    def _flash_streamable(self):
+        return (os.environ.get("EXL3_NOVA_FLASH_STREAM") == "1"
+                and getattr(self.config, "architecture", None) == "MistralLarge5ForCausalLM"
+                and not self.gated and self.activation_fn == "clamped_relu2"
+                and not torch.are_deterministic_algorithms_enabled())
+
     def _cpu_projection_config(self, start, mixed):
         """Describe the transfer layouts, or keep everything on the worker
         when mixed-rate streaming is disabled."""
@@ -717,10 +724,7 @@ class BlockSparseMLP_CPU:
 
         ud = dims(self.ups[start])
         dd = dims(self.downs[start])
-        grouped = (mixed and os.environ.get("EXL3_NOVA_FLASH_STREAM") == "1"
-                   and getattr(self.config, "architecture", None) == "MistralLarge5ForCausalLM"
-                   and not self.gated and self.activation_fn == "clamped_relu2"
-                   and not torch.are_deterministic_algorithms_enabled())
+        grouped = mixed and self._flash_streamable()
         if mixed and not grouped:
             return ud[0], dd[1], None, None
         gd = dims(self.gates[start]) if self.gated else None
@@ -771,6 +775,8 @@ class BlockSparseMLP_CPU:
         self.cpu_split_first = None   # split offload: first CPU-resident (tail) expert index
         self._split_map = None        # dynamic placement: router id -> physical slot
         self._nova_profile = None
+        self._flash_cache = None
+        self._flash_resident = False
 
     def cpu_maybe_offload_load(self, device, **kwargs) -> bool:
         """Whole-layer offload claim: when the budget allows and the layer is eligible,
@@ -870,6 +876,12 @@ class BlockSparseMLP_CPU:
                 self._split_promo_n = 0
                 self._split_demo_n = 0
             register_split_module(self.config.infer_params, self)
+        elif self.cpu_split_first is not None and self._flash_resident and self._split_wfirst < self.cpu_split_first:
+            from .nova_flash import PromptCache
+            self._flash_cache = PromptCache(self, self.cpu_host.specs[self.cpu_layer_idx])
+            self._split_map = self._flash_cache.device_map
+            self._split_hist = torch.zeros(self.num_experts, dtype = torch.float, device = self.device)
+            self._split_selcpu_t = None
 
     def cpu_unload(self):
         if self.cpu_split_first is not None:
@@ -882,6 +894,8 @@ class BlockSparseMLP_CPU:
              self.num_local_experts, self.routing_first, self.routing_last) = self._split_saved
             self._split_saved = None
             self.cpu_split_first = None
+            self._flash_cache = None
+            self._flash_resident = False
             self._split_prefill_gpu_counts = None
             if self._split_map is not None:
                 reg = getattr(self.config.infer_params, "moe_cpu_swap_modules", None)
@@ -918,7 +932,12 @@ class BlockSparseMLP_CPU:
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks."""
         self._split_prefill_gpu_counts = None
-        if self._split_map is not None:
+        if self._flash_cache is not None and self._flash_cache.pending is not None:
+            # The prior pass recorded the last event on this device's promotion
+            # stream. Neither the old nor the new owner can be used until it lands.
+            torch.cuda.current_stream(self.device).wait_event(self._flash_cache.pending)
+            self._flash_cache.pending = None
+        if self._split_map is not None and self._flash_cache is None:
             self._split_submit_rows = bsz
             self._split_swap_tick()
             if self._split_spares and bsz >= self.cpu_host.stream_min_rows and self._split_pending:
@@ -962,7 +981,8 @@ class BlockSparseMLP_CPU:
         if overlap_opt and stream_eligible and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
             E_cpu = spec["num_experts"]
             total_bins = self.cpu_split_first + E_cpu
-            if total_bins == self.num_experts + self._split_spares:
+            extra = self._flash_cache.size if self._flash_cache else self._split_spares
+            if total_bins == self.num_experts + extra:
                 all_flat = selected_experts.reshape(-1)
                 all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
                 all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
@@ -977,11 +997,19 @@ class BlockSparseMLP_CPU:
                 # histogram in physical slot order. No extra GPU operations.
                 calibration = getattr(self, "_flash_counts", None)
                 if calibration is not None:
-                    calibration[:] = [a + b for a, b in zip(calibration, all_h[1:], strict = True)]
+                    if self._flash_cache:
+                        for i, physical in enumerate(self._flash_cache.mapping):
+                            calibration[i] += all_h[1 + physical]
+                    else:
+                        calibration[:] = [a + b for a, b in zip(calibration, all_h[1:], strict = True)]
         partial, pending = self.cpu_host.begin_prefill(
             self.cpu_layer_idx, y, sel_cpu, routing_weights,
             precomputed_counts = pre_cpu_counts, defer_compute = overlap_opt)
         if pending is not None:
+            if self._flash_cache and pre_cpu_counts is not None:
+                plan = self._flash_cache.plan(gpu_list, cpu_list, pending["batches"])
+                if plan:
+                    pending["cache_plan"] = self._flash_cache, plan
             return None, ("streamed_prefill", pending)
         return partial, None
 
@@ -1263,7 +1291,23 @@ class BlockSparseMLP_CPU:
         if counts is not None and len(counts) == self.num_experts:
             perm = sorted(range(self.num_experts), key = lambda e: -counts[e])
             self._split_seeded = True
-        elif mixed and not self.tid2eid_key and plan is None:
+        if (mixed and plan is None and not self.tid2eid_key and MOE_BATCH_RECON
+                and os.environ.get("EXL3_NOVA_FLASH_RESIDENT") == "1"
+                and self._flash_streamable() and not torch.version.hip
+                and not self.config.infer_params.no_reconstruct and self.latent_in is not None
+                and all(l.key + ".mul1" in stc.tensor_file_map and l.key + ".bias" not in stc.tensor_file_map
+                        for ls in (self.ups, self.downs) for l in ls)):
+            from ..model.moe_mixed import cache_order
+            self._flash_resident = True
+            if self._split_seeded:
+                perm[:first] = sorted(perm[:first], key = layouts.__getitem__)
+            else:
+                perm = cache_order(layouts, first)
+            from .moe_batch_recon import RECON_FOLDED
+            # Keep immutable backing copies only for the replaceable suffix.
+            if RECON_FOLDED:
+                wfirst = first - min(first, max(0, int(os.environ.get("EXL3_NOVA_FLASH_HOT", "0"))))
+        elif mixed and perm is None and not self.tid2eid_key and plan is None:
             perm = _uniform_resident_order(layouts, first)
         if perm is not None:
             self._split_perm = perm
@@ -1316,6 +1360,8 @@ class BlockSparseMLP_CPU:
         self.cpu_split_first = first
         self._nova_sample = plan[2] if plan and len(plan) == 3 else None
         mode = ("promote-on-miss" if spares else "dynamic") if self._split_dynamic else "static"
+        if self._flash_resident and wfirst < first:
+            mode = f"prompt cache, {first - wfirst} replaceable"
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"
               + (f", {spares} spare slots" if spares else "")

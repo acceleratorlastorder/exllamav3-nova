@@ -1,0 +1,183 @@
+"""Flash expert caching and groups for the existing fixed-layout CUDA kernels."""
+
+import os
+from copy import copy
+from itertools import groupby
+
+import torch
+
+
+class PromptCache:
+    """Keep the worker's original weights for reusable GPU slots. No write
+    ever targets the host arena. Ids in plans are relative to the CPU slice."""
+
+    def __init__(self, layer, spec):
+        self.first = layer.cpu_split_first
+        self.offset = layer._split_wfirst
+        self.size = self.first - self.offset
+        self.linears = [(layer.ups[i].inner, layer.downs[i].inner) for i in range(self.offset, self.first)]
+        self.residents = list(range(self.size))
+        self.slots = []
+        for variant in spec["variants"]:
+            slots = [e for e in variant["ids"] if e < self.size]
+            if slots:
+                # The ring supplies up/down in this exact order. Equal total
+                # sizes alone are insufficient when projection bitrates differ.
+                for slot in slots:
+                    sizes = tuple(l.trellis.nbytes for l in self.linears[slot])
+                    if (0, *sizes) != variant["proj_bytes"]:
+                        raise ValueError("Incompatible GPU and CPU expert layouts in Flash cache")
+                self.slots.append((slots, variant["ids"]))
+        self.mapping = list(range(self.first)) + list(range(self.first + self.size, layer.num_experts + self.size))
+        self.device_map = torch.tensor(self.mapping, dtype = torch.long, device = layer.device)
+        self.fills = 0
+        self.refresh = max(0, int(os.environ.get("EXL3_NOVA_FLASH_REFRESH", "0")))
+        self.pending = None
+        self.steps = self.promotions = 0
+
+    def plan(self, gpu, cpu, batches):
+        # A cache hit is represented by its GPU slot. Only consider replacements
+        # that will already be transferred by this layer's streamed prefill.
+        available = {e for batch in batches for e in batch}
+        replacements = {}
+        for slots, ids in self.slots:
+            cold = sorted(slots, key = lambda s: gpu[self.offset + s])
+            hot = sorted((e for e in ids if e in available), key = cpu.__getitem__, reverse = True)
+            for slot, expert in zip(cold, hot):
+                if cpu[expert] <= gpu[self.offset + slot]:
+                    break
+                replacements[expert] = slot
+        return replacements
+
+    def fill(self, slot, expert, packed, aux):
+        # The original GPU contribution was computed before finish_prefill.
+        # Copy on the consuming stream before the ring slot can be reused.
+        pos = 0
+        for name, linear in zip(("u", "d"), self.linears[slot]):
+            dst = linear.trellis.view(torch.int16).view(-1)
+            dst.copy_(packed[pos:pos + dst.numel()])
+            pos += dst.numel()
+            linear.suh.copy_(aux["suh_" + name][expert])
+            linear.svh.copy_(aux["svh_" + name][expert])
+        self.replace(slot, expert)
+        self.fills += 1
+
+    def replace(self, slot, expert):
+        previous = self.residents[slot]
+        self.mapping[self.offset + previous] = self.first + previous
+        self.mapping[self.offset + expert] = self.offset + slot
+        self.residents[slot] = expert
+
+    def decode_plan(self, hist):
+        # Histograms use router ids. Match only within a single layout and
+        # favor a few frequent misses over DMA for one-off selections.
+        candidates = []
+        for slots, ids in self.slots:
+            hot = sorted((e for e in ids if hist[e] >= 4 and self.mapping[self.offset + e] >= self.first),
+                         key = hist.__getitem__, reverse = True)
+            cold = sorted(slots, key = lambda s: hist[self.residents[s]])
+            for expert, slot in zip(hot, cold):
+                gain = hist[expert] - hist[self.residents[slot]]
+                if gain < 3:
+                    break
+                candidates.append((gain, slot, expert))
+        return sorted(candidates, reverse = True)[:2]
+
+    def after_resident(self, layer, rows):
+        host, idx = layer.cpu_host, layer.cpu_layer_idx
+        if rows != 1:
+            if self.steps:
+                layer._split_hist.zero_()
+                self.steps = 0
+            return
+        self.steps += 1
+        # Allow eight steps for the first sample. Offset the check by layer
+        # so the whole model never starts a large transfer at a single step.
+        if self.steps < 8 or (self.steps - 8) % self.refresh != idx % self.refresh:
+            return
+        # Reading the counts also completes this layer's GPU weight reads.
+        # Subsequent layers can run while the promotion stream copies weights.
+        hist = layer._split_hist[self.offset:].tolist()
+        layer._split_hist.mul_(0.5)
+        for _, slot, expert in self.decode_plan(hist):
+            if host.promote_ready(idx, expert):
+                self.pending = host.promote_expert(idx, expert, (None, *self.linears[slot]))
+                self.replace(slot, expert)
+                self.promotions += 1
+        if self.pending is not None:
+            self.publish()
+
+    def publish(self):
+        from ..util.device_copy import host_to_device
+        self.device_map.copy_(host_to_device(torch.tensor(self.mapping, dtype = torch.long), self.device_map.device))
+
+
+def resident_groups(layer):
+    """Reuse the original linears and shared scratch, with a pointer table
+    and a disjoint router interval per pair of resident bitrates."""
+    groups = []
+
+    def rates(i):
+        return layer.ups[i].inner.K, layer.downs[i].inner.K
+
+    for _, slots in groupby(range(layer.cpu_split_first), rates):
+        ids = list(slots)
+        first, end = ids[0], ids[-1] + 1
+        view = copy(layer)
+        view.ups, view.downs = layer.ups[first:end], layer.downs[first:end]
+        view.num_local_experts = len(ids)
+        view.routing_first, view.routing_last = first, end
+        view.load_local()
+        if not view.support_quant_paths or view.bc is None or view.bc_sh_exp:
+            raise ValueError(f"{layer.key}: unsupported Flash expert group")
+        groups.append(view)
+    return groups
+
+
+def decode(groups, y, selected, weights):
+    # All groups write the same output scratch. Copy the first partial
+    # before the next pair of fused kernels overwrites it.
+    total = None
+    for view in groups:
+        view.bc.run_bszN(y, selected, weights, False, False)
+        partial = view.experts_cfg.out_bszn[:y.shape[0]]
+        if total is None:
+            total = partial.clone()
+        else:
+            total.add_(partial)
+    return total
+
+
+def prefill(layer, y, selected, weights):
+    """Sort once, then let each group reconstruct using its own bit widths."""
+    rows, hidden = y.shape
+    total = torch.zeros((rows + 1, hidden), dtype = torch.float, device = y.device)
+    resident = layer.cpu_split_first
+    flat = selected.reshape(-1)
+    valid = (flat >= 0) & (flat < resident)
+    keys, order = torch.where(valid, flat, resident).sort()
+    counts = getattr(layer, "_split_prefill_gpu_counts", None)
+    layer._split_prefill_gpu_counts = None
+    if counts is None:
+        bounds = torch.searchsorted(keys, torch.arange(resident + 1, device = y.device))
+        counts = (bounds[1:] - bounds[:-1]).tolist()
+    starts = [0]
+    for count in counts[:resident]:
+        starts.append(starts[-1] + count)
+    if not starts[-1]:
+        return total
+    order = order[:starts[-1]]
+    tokens = torch.cat((order // selected.shape[-1], order.new_full((1,), rows)))
+    weights = weights.reshape(-1).index_select(0, order).half()
+    weights = torch.cat((weights, weights.new_zeros(1)))
+    y = y.contiguous()
+    for view in layer._flash_groups:
+        lo, hi = view.routing_first, view.routing_last
+        sizes = counts[lo:hi]
+        active = [i for i, size in enumerate(sizes) if size]
+        if active:
+            recon = view._batch_recon_layer(y)
+            for batch in recon.plan(active, sizes.__getitem__):
+                recon.run_group(y, total, tokens, weights, batch,
+                                [starts[lo + i] for i in batch], [sizes[i] for i in batch])
+    return total

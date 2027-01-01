@@ -78,3 +78,34 @@ def placement_mask(layouts, counts, permutation, resident):
     for i in chosen:
         mask[permutation[i]] = 1
     return mask
+
+
+def cache_order(layouts, resident, max_groups = 4):
+    """Allocate GPU slots across the common, expensive projection pairs.
+
+    Rank layouts by population times squared packed size. Divide slots
+    proportionately using midpoint rounding, capped by group population.
+    No calibration text or previous routing history is needed.
+    """
+    if not 0 < resident < len(layouts) or max_groups <= 0:
+        raise ValueError("Invalid resident group size")
+    groups = defaultdict(list)
+    for expert, pair in enumerate(layouts):
+        groups[pair].append(expert)
+    scores = {pair: len(ids) * sum(pair) ** 2 for pair, ids in groups.items()}
+    ranked = sorted(groups, key = scores.__getitem__, reverse = True)
+    eligible = ranked[:max_groups]
+    capacity = sum(len(groups[pair]) for pair in eligible)
+    for pair in ranked[max_groups:]:
+        if capacity >= resident:
+            break
+        eligible.append(pair)
+        capacity += len(groups[pair])
+    sizes = dict.fromkeys(eligible, 0)
+    for _ in range(resident):
+        best = max((pair for pair in eligible if sizes[pair] < len(groups[pair])),
+                   key = lambda pair: scores[pair] / (sizes[pair] + 0.5))
+        sizes[best] += 1
+    selected = [expert for pair in sorted(eligible) for expert in groups[pair][:sizes[pair]]]
+    keep = set(selected)
+    return selected + [i for i in range(len(layouts)) if i not in keep]

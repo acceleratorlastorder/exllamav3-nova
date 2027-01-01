@@ -66,11 +66,14 @@ for matching projection sizes close to the layer average to retain the GPU fast
 path. Explicit profiles take precedence. The placement preserves all ten expert
 selections per token.
 
-For the [Flash RTX 3090 preset and measurements](FLASH.md), start with a clean
-shell and the same native extension. The preset uses pinned host memory and
-4,096-token chunks. The benchmark includes uncached prompts through 8,192 tokens.
+For the [Flash RTX 3090 presets and measurements](FLASH.md), start with a clean
+shell and the same native extension. Both use pinned host memory. The adaptive
+preset chooses GPU experts from the prompt, uses 8,192-token chunks and keeps
+backing copies in RAM. The static preset uses 4,096-token chunks and supports
+offline calibration. Run one command at a time.
 
 ```sh
+python -m nova.checks.check_flash "/path/to/flash-exl3" --adaptive-3090 --benchmark
 python -m nova.checks.check_flash "/path/to/flash-exl3" --fast-3090 --benchmark
 ```
 

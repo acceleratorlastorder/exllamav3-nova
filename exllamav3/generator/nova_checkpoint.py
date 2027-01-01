@@ -19,15 +19,25 @@ def inline_checkpoint(job, seq, start, end, boundary):
     """Plan checkpoints for the final chunk, including resumed prompts in edit mode."""
     gen = job.generator
     edits = os.environ.get("EXL3_NOVA_EDIT_CHECKPOINT") == "1"
+    flash = (gen.model.__class__.__name__ == "MistralLarge5Model"
+             and os.environ.get("EXL3_NOVA_FLASH_STREAM") == "1"
+             and gen.draft_model is None and not gen.mtp_draft)
+    if flash:
+        # Flash has no auxiliary drafter. Keep the final partial page in
+        # the same MoE pass, splitting only the recurrent scans at the cut.
+        if not PAGE_SIZE < end - start <= 8192 or boundary <= start:
+            return None
+    elif (gen.model.__class__.__name__ != "NemoChonkModel" or not gen.mtp_draft
+          or gen.draft_model.__class__.__name__ != "NemoChonkMTPModel"
+          or not 8192 <= end - start <= 32768):
+        return None
     if ((start and not edits) or start < 0 or start % PAGE_SIZE
-            or not 8192 <= end - start <= 32768 or end != len(seq.sequence_ids) - 1
+            or end != len(seq.sequence_ids) - 1
             or not 0 < end - boundary < PAGE_SIZE or boundary % PAGE_SIZE
             or len(seq.input_ids) != end + 1 or len(job.sequences) != 1
             or job.time_first_token is not None or job.embeddings
-            or gen.max_batch_size != 1 or not gen.mtp_draft
-            or gen.draft_model.__class__.__name__ != "NemoChonkMTPModel"
+            or gen.max_batch_size != 1
             or gen.pipeline is not None or gen.model.loaded_tp or torch.version.hip is not None
-            or gen.model.__class__.__name__ != "NemoChonkModel"
             or torch.are_deterministic_algorithms_enabled()):
         return None
     from ..modules.gated_delta_net import GDNState, GDNLayerState, GatedDeltaNet, _gdn_sub_chunk
@@ -46,7 +56,7 @@ def inline_checkpoint(job, seq, start, end, boundary):
     checkpoint = InlineCheckpoint(state, layers, boundary, end)
     # An edit before the last full page makes its state unusable. Preserve one
     # earlier state at an existing scan boundary, without splitting any work.
-    if edits:
+    if edits and not flash:
         offset = (boundary - start - 1) // _gdn_sub_chunk * _gdn_sub_chunk
         earlier = start + offset
         cache = gen.recurrent_cache

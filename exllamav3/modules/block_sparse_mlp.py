@@ -628,6 +628,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.mtile_ok = False
         self.fused_rows = TEMP_ROWS_FUSED
         self.batch_recon = None
+        self._flash_groups = None
         self._cpu_init_state()
 
     def _swiglu_softcap_mul(self, g: torch.Tensor, u: torch.Tensor, a: torch.Tensor, limit: float):
@@ -1036,6 +1037,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if device is not None and torch.device(device).type == "cuda":
             self.cpu_post_load()
             self.load_local(**kwargs)
+            if self._flash_resident and not self.support_quant_paths and self.is_quantized and BATCH_RECON:
+                from .nova_flash import resident_groups
+                self._flash_groups = resident_groups(self)
             self.load_routing(**kwargs)
 
 
@@ -1080,6 +1084,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         is the working set on top. The autosplit measuring forward routes a dummy state, so
         what it sees of these depends on that routing; the loader takes this bound instead
         (autosplit_extra_measure)"""
+        if self._flash_groups:
+            # The groups run sequentially and all share the same matrix shapes.
+            return self._flash_groups[0].prefill_worst_case_parts(rows, assignments)
         if self.cpu_offload or self.multi_up is None:
             return 0, 0
         h = self.expert_size
@@ -1209,6 +1216,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     @override
     def unload(self):
         self._nova_verify_cache = None
+        self._flash_groups = None
         self.cpu_unload()
         self.bc = None
         self.bc_routable = None
@@ -1576,6 +1584,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Empty slice
         elif self.intermediate_size == 0 or self.num_local_experts == 0:
             final_hidden_states = torch.zeros(eshape, dtype = torch.float, device = y.device)
+
+        elif self._flash_groups:
+            from .nova_flash import decode, prefill
+            if bsz <= self._bszn_max():
+                final_hidden_states = decode(self._flash_groups, y, selected_experts, routing_weights).view(eshape)
+            else:
+                fhs_ext = prefill(self, y, selected_experts, routing_weights)
+                final_hidden_states = fhs_ext[:bsz].view(eshape)
 
         # Torch/C++/fused path
         elif (
@@ -2037,6 +2053,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         shared_hidden_states = None
         if cpu_pending is not None and bsz <= self._bszn_max() and self.shared_experts and not bc_sh_exp:
             shared_hidden_states = self.shared_experts.forward(x, params)
+
+        if self._flash_cache is not None and self._flash_cache.refresh and not params.get("autosplit_measure"):
+            self._flash_cache.after_resident(self, bsz)
 
         # CPU tail partial folds in before the post norms (nonlinear: they must see the
         # complete routed sum). Only pass fhs_ext when present so 4-arg stubs keep working.

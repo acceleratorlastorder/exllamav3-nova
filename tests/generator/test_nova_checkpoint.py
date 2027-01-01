@@ -91,9 +91,40 @@ def test_incomplete_capture_is_never_published(monkeypatch):
     assert not job.generator.recurrent_cache
 
 
-@pytest.mark.parametrize("end", [8193, 16383, 32513, 32767])
+def enable_flash(monkeypatch, job):
+    monkeypatch.setenv("EXL3_NOVA_FLASH_STREAM", "1")
+    gen = job.generator
+    gen.model = type("MistralLarge5Model", (), {"loaded_tp": False})()
+    gen.mtp_draft, gen.draft_model = False, None
+    job.recurrent_state.target.cache.model = gen.model
+
+
+def test_flash_checkpoint_requires_single_target_and_streaming(monkeypatch):
+    job, seq, _ = example(monkeypatch, 511)
+    enable_flash(monkeypatch, job)
+
+    def build():
+        return inline_checkpoint(job, seq, 0, 511, 256)
+
+    assert build().offset == 256
+    job.generator.draft_model = object()
+    assert build() is None
+    job.generator.draft_model = None
+    job.generator.mtp_draft = True
+    assert build() is None
+    job.generator.mtp_draft = False
+    monkeypatch.delenv("EXL3_NOVA_FLASH_STREAM")
+    assert build() is None
+    job, seq, _ = example(monkeypatch, 8193)
+    enable_flash(monkeypatch, job)
+    assert inline_checkpoint(job, seq, 0, 8193, 8192) is None
+
+
+@pytest.mark.parametrize("end", [257, 511, 4095, 8191, 8193, 16383, 32513, 32767])
 def test_gdn_forward_splits_at_prefix_and_processes_tail_once(monkeypatch, end):
     job, seq, layers = example(monkeypatch, end)
+    if end <= 8192:
+        enable_flash(monkeypatch, job)
     cut = end // PAGE_SIZE * PAGE_SIZE
     snapshot = inline_checkpoint(job, seq, 0, end, cut)
     target = job.recurrent_state.target

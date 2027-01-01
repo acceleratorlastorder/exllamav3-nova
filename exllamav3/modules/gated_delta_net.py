@@ -1580,7 +1580,7 @@ class GatedDeltaNet(Module):
         # sub-chunk size while keeping identical math (FLA scan already sub-chunks at 2048).
         sub = _gdn_sub_chunk
         if (
-            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            sub > 0 and (bsz * seqlen > sub or params.get("_nova_checkpoint") is not None) and seqlen > 1 and
             not save_history and not spec_step and
             "capture" not in params and "capture_sens" not in params
         ):

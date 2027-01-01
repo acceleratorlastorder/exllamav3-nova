@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 
-def configure_3090():
+def configure_3090(adaptive = False):
     # The worker reads these at import time. Keep changes local to this process.
     os.environ.update(
         EXL3_NOVA_FLASH_STREAM = "1",
@@ -19,6 +19,19 @@ def configure_3090():
         EXL3_MOE_CPU_WSLOT_MB = "48",
         EXL3_MOE_RECON_PAD = "1.5",
     )
+    if adaptive:
+        os.environ.setdefault("EXL3_NOVA_FLASH_REFRESH", "10")
+        os.environ.update(
+            EXL3_NOVA_FLASH_RESIDENT = "1",
+            EXL3_NOVA_FLASH_HOT = "28",
+            EXL3_NOVA_INLINE_CHECKPOINT = "1",
+            EXL3_MOE_CPU_SLOT_ROWS = "512",
+            EXL3_MOE_STREAM_T = "6",
+            EXL3_MOE_CPU_WSLOT_MB = "54",
+            EXL3_MOE_RECON_PAD = "1.75",
+            EXL3_MOE_PREFILL_OVERLAP = "1",
+            EXL3_MOE_RECON_FOLDED = "1",
+        )
 
 
 def matches_placement(mask, config, cpu_experts):
@@ -32,8 +45,11 @@ def matches_placement(mask, config, cpu_experts):
 def main():
     parser = argparse.ArgumentParser(description = __doc__)
     parser.add_argument("model_dir")
-    parser.add_argument("--fast-3090", action = "store_true",
-                        help = "Use grouped Flash streaming, pinned arena and the Ryzen 5950X preset")
+    presets = parser.add_mutually_exclusive_group()
+    presets.add_argument("--fast-3090", action = "store_true",
+                         help = "Use grouped Flash streaming, pinned arena and the Ryzen 5950X preset")
+    presets.add_argument("--adaptive-3090", action = "store_true",
+                         help = "Keep a GPU expert cache populated by prompt routing. Uses additional host RAM")
     parser.add_argument("--cpu-experts", type = int)
     parser.add_argument("--threads", type = int)
     parser.add_argument("--chunk", type = int)
@@ -44,14 +60,15 @@ def main():
     modes.add_argument("--save-placement", type = Path, help = "Write a new mask using the warm-up or --calibration")
     parser.add_argument("--calibration", type = Path, help = "UTF-8 sample for --save-placement")
     args = parser.parse_args()
-    if args.fast_3090:
-        configure_3090()
+    tuned = args.fast_3090 or args.adaptive_3090
+    if tuned:
+        configure_3090(args.adaptive_3090)
     if args.cpu_experts is None:
-        args.cpu_experts = 480 if args.fast_3090 else 464
+        args.cpu_experts = 484 if args.adaptive_3090 else (480 if args.fast_3090 else 464)
     if args.threads is None:
-        args.threads = 14 if args.fast_3090 else 12
+        args.threads = 14 if tuned else 12
     if args.chunk is None:
-        args.chunk = 4096 if args.fast_3090 else 512
+        args.chunk = 8192 if args.adaptive_3090 else (4096 if args.fast_3090 else 512)
     if not 0 < args.chunk <= args.context or (args.benchmark and args.context < 8192 + 64):
         parser.error("Choose a positive chunk within the context and allow at least 8256 tokens for --benchmark")
     if args.calibration and not args.save_placement:
@@ -75,7 +92,7 @@ def main():
     config.infer_params.moe_cpu_split = args.cpu_experts
     config.infer_params.moe_cpu_offload = 0
     config.infer_params.moe_cpu_threads = args.threads
-    config.infer_params.moe_cpu_pinned_arena = args.fast_3090
+    config.infer_params.moe_cpu_pinned_arena = tuned
     tokenizer = Tokenizer.from_config(config)
     model = Model.from_config(config)
     if args.save_placement or args.benchmark:
@@ -109,15 +126,26 @@ def main():
             if args.fast_3090 and any(not m.support_quant_paths or m._split_dynamic or
                                       "variants" not in m.cpu_host.specs[m.cpu_layer_idx] for m in layers):
                 raise RuntimeError("The fast preset requires mixed CPU rates and uniform GPU rates on every layer")
+            if args.adaptive_3090 and any(m._flash_cache is None or not (m._flash_groups or m.support_quant_paths)
+                                          for m in layers):
+                raise RuntimeError("Adaptive Flash caching was not initialized on every layer")
+            detail = (f"{layers[0]._flash_cache.size} GPU slots per layer also backed in RAM" if args.adaptive_3090 else
+                      f"{sum(m.support_quant_paths for m in layers)} with uniform GPU rates")
             print(f"Loaded in {time.monotonic() - started:.1f} s, {len(layers)} MoE layers, "
-                  f"{resident} GPU / {args.cpu_experts} CPU per layer, "
-                  f"{sum(m.support_quant_paths for m in layers)} with uniform GPU rates", flush = True)
+                  f"{resident} GPU / {args.cpu_experts} CPU-only per layer, {detail}", flush = True)
             generator = Generator(model = model, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
                                   max_chunk_size = args.chunk, recurrent_cache_size = 512 * 1024**2)
             if args.save_placement:
                 calibrate(generator, layers, ids, args.save_placement)
             if args.benchmark:
                 benchmark(generator, tokenizer)
+                if args.adaptive_3090:
+                    fills = sum(m._flash_cache.fills for m in layers)
+                    if not fills:
+                        raise RuntimeError("No experts were cached during the benchmark")
+                    print(f"Reused {fills} streamed expert transfers to fill GPU slots", flush = True)
+                    moves = sum(m._flash_cache.promotions for m in layers)
+                    print(f"Copied {moves} additional experts during generation", flush = True)
             for prompt, expected in checks:
                 answer, stats = generator.generate(
                     prompt = model.default_chat_prompt(prompt), encode_special_tokens = True,

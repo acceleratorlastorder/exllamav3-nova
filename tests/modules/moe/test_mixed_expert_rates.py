@@ -41,7 +41,7 @@ def _make_exl3_linear(config, key, in_f, out_f, K, codebook, gen, device, out_dt
     return lin
 
 
-def _build_mlp(device, num_experts, top_k, H, I, proj_specs, gated = True):
+def _build_mlp(device, num_experts, top_k, H, I, proj_specs, gated = True, act = None):
     """proj_specs: dict(g=[(K, cb), ...], u=[...], d=[...]) of length num_experts."""
     config = NullConfig()
     gen = torch.Generator().manual_seed(42)
@@ -58,7 +58,7 @@ def _build_mlp(device, num_experts, top_k, H, I, proj_specs, gated = True):
         key_routing_gate = "gate",
         interm_dtype = torch.half,
         out_dtype = torch.float,
-        activation_fn = "silu" if gated else "relu2",
+        activation_fn = act or ("silu" if gated else "relu2"),
     )
     mlp.device = device
     # Install fp16 router weights (LinearFP16 stores weight as [in_features, out_features])
@@ -122,6 +122,38 @@ def test_different_rates_between_projections_stay_fused(device):
         assert mlp.multi_up.K == 2 and mlp.multi_down.K == 1.5
     finally:
         mlp.unload()
+
+
+@torch.inference_mode()
+def test_flash_resident_ranges(device):
+    from exllamav3.modules.nova_flash import resident_groups, prefill, decode
+
+    specs = {"u": [(k, "mul1") for k in (1, 1, 1.5, 2, 2, 2.5)],
+             "d": [(k, "mul1") for k in (2, 2, 2.5, 1.5, 1.5, 1)]}
+    m = _build_mlp(device, 6, 3, 256, 512, specs, gated = False, act = "clamped_relu2")
+    try:
+        m.cpu_split_first = 6
+        m._flash_groups = resident_groups(m)
+        assert [(g.routing_first, g.routing_last) for g in m._flash_groups] == [(0, 2), (2, 3), (3, 5), (5, 6)]
+        gen = torch.Generator().manual_seed(7)
+        # Include a completely offloaded token and a worker id beyond the GPU slice.
+        ids = torch.tensor([[6, 8, 9], [0, 2, 5], [4, 1, 8], [5, 3, 2]], device = device).repeat(64, 1)
+        weights = torch.rand(ids.shape, generator = gen).half().to(device)
+        x = (torch.randn((len(ids), 256), generator = gen) * 0.1).half().to(device)
+        expected = torch.zeros_like(x, dtype = torch.float)
+        for i, (up, down) in enumerate(zip(m.ups, m.downs, strict = True)):
+            r, p = torch.where(ids == i)
+            a = m.gateless_act(up.forward(x[r], {}))
+            expected[r] += down.forward(a, {}).float() * weights[r, p, None].float()
+        for n in (1, 4):
+            out = decode(m._flash_groups, x[:n], ids[:n], weights[:n])
+            assert (out[0] == 0).all()
+            torch.testing.assert_close(out, expected[:n], rtol = 0.02, atol = 0.005 * expected.abs().max().item())
+        out = prefill(m, x, ids, weights)
+        torch.testing.assert_close(out[:-1], expected, rtol = 0.02, atol = 0.005 * expected.abs().max().item())
+    finally:
+        m.cpu_split_first = None
+        m.unload()
 
 
 @torch.inference_mode()

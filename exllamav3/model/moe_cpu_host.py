@@ -2049,10 +2049,11 @@ class MoeCpuHost:
             P["stream"].synchronize()
 
 
-    def _promo_parts(self, layer_idx, linears):
+    def _promo_parts(self, layer_idx, linears, spec = None):
         """(projection index in the worker's (g, u, d) order, name, Linear, byte offset, bytes) of
         the expert's projections; `linears` is (gate or None, up, down)"""
-        spec = self.specs[layer_idx]
+        if spec is None:
+            spec = self.specs[layer_idx]
         gb, ub, db = spec["proj_bytes"]
         parts, li, off = [], 0, 0
         for name, lin, nb in zip(("g", "u", "d"), linears, (gb, ub, db)):
@@ -2069,6 +2070,8 @@ class MoeCpuHost:
         the trellis block by DMA from the arena, repacked to native order, the aux tensors from
         their GPU copies. Enqueued on the device's promotion stream; returns the event after it"""
         spec = self.specs[layer_idx]
+        if "variants" in spec:
+            spec = next(v for v in spec["variants"] if cpu_local in v["stage_map"])
         eb = spec["expert_bytes"]
         ci, off = self.layer_blocks[layer_idx][cpu_local]
         src = self.arena_views[ci][off // 2 : (off + eb) // 2]
@@ -2082,7 +2085,7 @@ class MoeCpuHost:
             # Raw memcpy: torch's copy_ does not take the registered arena for pinned memory and would
             # copy synchronously (the same for the device-to-host copies of demote_expert)
             ext.cuda_memcpy_async(raw.data_ptr(), src.data_ptr(), eb, 1)
-            for li, name, lin, o, nb in self._promo_parts(layer_idx, linears):
+            for li, name, lin, o, nb in self._promo_parts(layer_idx, linears, spec):
                 dst = lin.trellis.view(torch.int16)
                 piece = raw[o // 2 : (o + nb) // 2]
                 group, planar = layout[("g", "u", "d").index(name)]
@@ -2548,6 +2551,7 @@ class MoeCpuHost:
         restore = state["restore"]
         fused_t = state["fused_t"]
         batches = state["batches"]
+        cache_plan = state.get("cache_plan")
 
         rows = y.shape[0]
         h = y.shape[1]
@@ -2718,6 +2722,12 @@ class MoeCpuHost:
                         dy_h.mul_(we)
                         out.index_add_(0, idx_s, dy_h)
                         del dy, dy_h
+                if cache_plan:
+                    cache, replacements = cache_plan
+                    for bi, e in enumerate(batch):
+                        if e in replacements:
+                            start = bi * exp_b // 2
+                            cache.fill(replacements[e], e, vslot[start:start + exp_b // 2], aux)
                 st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
 
                 # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
@@ -2725,6 +2735,8 @@ class MoeCpuHost:
                     nws = self._enqueue_prefill_batch(state, next_enq)
                     ws_queue.append(nws)
                     next_enq += 1
+            if cache_plan:
+                cache_plan[0].publish()
 
             if tail_jobs:
                 self._collect_compute(tail_jobs, out_t, rtmp, h)
