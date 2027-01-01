@@ -60,12 +60,19 @@ run may spend additional time compiling Triton kernels. The example targets 24 G
 and 128 GiB system memory. For TabbyAPI, the corresponding expert settings are
 `cpu_moe_split_experts: 464`, `cpu_moe_threads: 12` and `cpu_moe_pinned_arena: false`.
 
-The 36 routed layers keep 48 of 512 experts each on the GPU. When projection sizes
-vary within a layer, Nova uses static placement and computes offloaded experts on
-the CPU during both prefill and decode. Streaming and swapping require fixed-size
-slots. Without a routing profile, Nova looks for a group with matching projection
-sizes close to the layer average to retain the GPU fast path. Explicit profiles
-take precedence. The placement preserves all ten expert selections per token.
+The default above keeps 48 of 512 experts on the GPU in each of 36 routed layers.
+Mixed projection sizes use static placement. Without a routing profile, Nova looks
+for matching projection sizes close to the layer average to retain the GPU fast
+path. Explicit profiles take precedence. The placement preserves all ten expert
+selections per token.
+
+For the [Flash RTX 3090 preset and measurements](FLASH.md), start with a clean
+shell and the same native extension. The preset uses pinned host memory and
+4,096-token chunks. The benchmark includes uncached prompts through 8,192 tokens.
+
+```sh
+python -m nova.checks.check_flash "/path/to/flash-exl3" --fast-3090 --benchmark
+```
 
 ## Runtime for the original NemoChonk checkpoint
 

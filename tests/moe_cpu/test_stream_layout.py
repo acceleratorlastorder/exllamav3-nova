@@ -106,7 +106,7 @@ def harness(monkeypatch):
         h.aux = {i: {key: [None] for key in ("suh_g", "svh_g", "suh_u", "svh_u", "suh_d", "svh_d")}
                  for i in range(len(specs))}
         h._stream_fused_t = lambda spec, aux, h: 0
-        h._stream_recon_layer = lambda st, layer_idx, spec, aux, device: None
+        h._stream_recon_layer = lambda st, layer_idx, spec, aux, device, variant = None: None
         h.pinned, h.next_wslot, h.wseq, h.gpu_base_ptr = True, 0, 0, 0
         h.arena_registered = None
         h.layer_blocks = [[(0, 0)] for _ in specs]
@@ -202,3 +202,69 @@ def test_deferred_prefetch_starts_once(harness, before_finish, K, experts):
     assert h.wseq == experts
     assert state["prefetched_ws"] == [e % h.num_wslots for e in range(experts)]
     assert torch.equal(out, torch.ones_like(out))
+
+
+def test_mixed_projection_boundaries_across_wrapped_slots(harness):
+    from exllamav3.model.moe_mixed import add_layouts
+
+    # Two equal-sized layouts with opposite projection widths, a native
+    # group and a larger expert. Use unique markers on each side of the join.
+    rates = [(1, 2.5), (2.5, 1), (1, 1), (1, 2.5), (2, 2), (2.5, 1), (1, 2.5)]
+    n = len(rates)
+    spec = harness.spec(1)
+    spec.update(num_experts = n, activation = 6)
+    add_layouts(spec, [((16, 16, up), (16, 16, down)) for up, down in rates])
+    h = harness.host([spec])
+    h.batch_experts = 2
+    h.layer_blocks[0] = []
+    h.aux[0] = {k: list(range(n)) for k in h.aux[0]}
+    offset = 0
+    for i, pair in enumerate(rates):
+        h.layer_blocks[0].append((0, offset * 2))
+        for projection, rate in enumerate(pair):
+            width = int(rate * 16)
+            h.arena_views[0][offset:offset + width].fill_(2 * i + projection + 1)
+            offset += width
+
+    def linear(x, view, dims, suh, svh, bias, scratch, out_dtype):
+        projection = int(out_dtype == torch.float)
+        assert dims[2] == rates[suh][projection]
+        assert (view == 2 * suh + projection + 1).all()
+        return torch.full_like(x, suh + 1, dtype = out_dtype)
+
+    h._dq_linear = linear
+    y = torch.ones((n, 16), dtype = torch.half)
+    sel = torch.arange(n).reshape(-1, 1)
+    state = h._prepare_prefill_streamed(
+        0, y, sel, torch.ones((n, 1)), spec, list(range(n)), h._ensure_stream_state("cpu"),
+        [1] * n, sel.flatten(), sel.flatten() + 1, 0, 0, defer_dma = True)
+    out = h.finish_prefill(state)
+    assert torch.equal(out, (sel + 1).expand_as(out).float())
+    assert state["prefetched_ws"] == [0, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_stager_translates_worker_ids_for_mixed_batches(harness, partial, monkeypatch):
+    from exllamav3.model import moe_cpu_host as mch
+    from exllamav3.model.moe_mixed import add_layouts, stage_views
+
+    spec = harness.spec(1)
+    spec.update(num_experts = 4, activation = 6)
+    add_layouts(spec, [((16, 16, k), (16, 16, 1)) for k in (2, 1, 2, 1)])
+    aliases = stage_views([spec])
+    h = harness.host([spec])
+    h.v_stage_tail, h.v_stage_head = [0], [0]
+    h.v_stage_jobs = [[0] * (mch.MOE_JOB_BYTES // 4)]
+    h.wslot_prev_seq, h.stage_done_addr, h.pinned_free_addr = [0], [0], [0]
+    monkeypatch.setattr(mch.ext, "exl3_moe_flag_wait", lambda *args: None, raising = False)
+    monkeypatch.setattr(mch.ext, "exl3_moe_flag_write", lambda *args: None, raising = False)
+    # With a partial registration, expert 3 lies beyond the pinned region.
+    # The entire batch must use the homogeneous worker alias in that case.
+    state = dict(formats = [spec["variants"][1]], batches = [[3, 1]], layer_idx = 0,
+                 st = h._ensure_stream_state("cpu"), y = torch.zeros(1), abort = 0,
+                 blocks = [(i, 0) for i in range(4)] if partial else None, pinned_chunks = 3)
+    h._enqueue_prefill_batch(state, 0)
+    job = h.v_stage_jobs[0]
+    assert h.v_stage_tail[0] == 1
+    assert job[1] == 2 and aliases[job[1] - 1] == (0, [1, 3])
+    assert job[2] == 2 and job[7:9] == [1, 0]

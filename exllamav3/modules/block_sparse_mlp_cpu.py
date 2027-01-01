@@ -706,8 +706,8 @@ class BlockSparseMLP_CPU:
         return layouts if len(set(layouts)) > 1 else None
 
     def _cpu_projection_config(self, start, mixed):
-        """Only fixed-stride layers can copy packed experts from RAM to the GPU.
-        For mixed rates, keep the auxiliary tensors on the worker as well."""
+        """Describe the transfer layouts, or keep everything on the worker
+        when mixed-rate streaming is disabled."""
         stc = self.config.stc
 
         def dims(linear):
@@ -717,9 +717,19 @@ class BlockSparseMLP_CPU:
 
         ud = dims(self.ups[start])
         dd = dims(self.downs[start])
-        if mixed:
+        grouped = (mixed and os.environ.get("EXL3_NOVA_FLASH_STREAM") == "1"
+                   and getattr(self.config, "architecture", None) == "MistralLarge5ForCausalLM"
+                   and not self.gated and self.activation_fn == "clamped_relu2"
+                   and not torch.are_deterministic_algorithms_enabled())
+        if mixed and not grouped:
             return ud[0], dd[1], None, None
         gd = dims(self.gates[start]) if self.gated else None
+        pd = dict(g = gd, u = ud, d = dd)
+        if grouped:
+            pairs = [(dims(u), dims(d)) for u, d in zip(self.ups[start:], self.downs[start:], strict = True)]
+            if any(u[:2] != ud[:2] or d[:2] != dd[:2] or u[2] is None or d[2] is None for u, d in pairs):
+                raise ValueError(f"{self.key}: incompatible mixed expert projection dimensions")
+            pd["mixed"] = pairs
         # Deferred reads fill the individual tensors in place.
         aux = {}
         for proj, group in (("u", self.ups), ("d", self.downs), ("g", self.gates)):
@@ -729,7 +739,7 @@ class BlockSparseMLP_CPU:
                 tensors = [stc.get_tensor(l.key + "." + suffix, self.device, optional = suffix == "bias",
                                           float2half = True) for l in group[start:]]
                 aux[f"{suffix}_{proj}"] = tensors if tensors[0] is not None else None
-        return ud[0], dd[1], dict(g = gd, u = ud, d = dd), aux
+        return ud[0], dd[1], pd, aux
 
     def _cpu_incompatible(self, split: bool) -> str | None:
         """Why the CPU worker cannot take this layer's routed experts, as far as the module's own
@@ -963,6 +973,11 @@ class BlockSparseMLP_CPU:
                 cpu_neg = all_h[0] + sum(gpu_list)
                 self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
                 pre_cpu_counts = (cpu_neg, cpu_list)
+                # Optional Flash calibration reuses the already synchronized
+                # histogram in physical slot order. No extra GPU operations.
+                calibration = getattr(self, "_flash_counts", None)
+                if calibration is not None:
+                    calibration[:] = [a + b for a, b in zip(calibration, all_h[1:], strict = True)]
         partial, pending = self.cpu_host.begin_prefill(
             self.cpu_layer_idx, y, sel_cpu, routing_weights,
             precomputed_counts = pre_cpu_counts, defer_compute = overlap_opt)
@@ -1304,7 +1319,7 @@ class BlockSparseMLP_CPU:
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"
               + (f", {spares} spare slots" if spares else "")
-              + (", mixed rates, CPU prefill" if mixed else "")
+              + ((", grouped prefill" if proj_dims else ", mixed rates, CPU prefill") if mixed else "")
               + (", placement from saved profile" if getattr(self, "_split_seeded", False) else ""))
         return True
 

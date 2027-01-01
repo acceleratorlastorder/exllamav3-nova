@@ -47,6 +47,16 @@ def test_native_sublayer_keys(tmp_path):
     assert sparse.mlp.routing_fn is routing_sigmoid_logit
 
 
+def test_placement_mask_uses_mixer_sublayer_keys(tmp_path):
+    from nova.checks.check_flash import matches_placement
+    config = _config(tmp_path)
+    bits = [1, 0] * 4
+    assert matches_placement({"layers.3": bits}, config, 4)
+    assert not matches_placement({"layers.2": bits}, config, 4)
+    assert not matches_placement({"layers.3": bits}, config, 5)
+    assert not matches_placement({"layers.3": [2, 0] * 4}, config, 4)
+
+
 def test_invalid_router_mode(tmp_path):
     with pytest.raises(ValueError, match = "router bias space"):
         _config(tmp_path, router_bias_space = "unknown")
@@ -75,9 +85,18 @@ def test_static_split_preserves_rate_pairs():
     assert _uniform_resident_order(layouts, 4) is None
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_mixed_experts_skip_streaming(mixed):
+@pytest.mark.parametrize("mixed, enabled, flash, deterministic, streamed", [
+    (False, False, False, False, True),
+    (True, False, True, False, False),
+    (True, True, False, False, False),
+    (True, True, True, True, False),
+    (True, True, True, False, True),
+])
+def test_expert_streaming(monkeypatch, mixed, enabled, flash, deterministic, streamed):
+    monkeypatch.setenv("EXL3_NOVA_FLASH_STREAM", str(int(enabled)))
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
     layer = BlockSparseMLP_CPU()
+    layer.activation_fn = "clamped_relu2"
     layer.ups = [SimpleNamespace(key = f"up{i}") for i in range(2)]
     layer.downs = [SimpleNamespace(key = f"down{i}") for i in range(2)]
     layer.gated, layer.gates, layer.device = False, [], "cpu"
@@ -87,16 +106,22 @@ def test_mixed_experts_skip_streaming(mixed):
         return {key: {"n_bytes": 2 * 8 * 8 * width, "shape": [8, 8, width]}}
 
     def fetch(key, *args, **kwargs):
-        assert not mixed
+        assert streamed
         return None if key.endswith(".bias") else torch.ones(1)
 
     layer.config = SimpleNamespace(stc = SimpleNamespace(get_tensor_meta = meta, get_tensor = fetch))
+    if flash:
+        layer.config.architecture = "MistralLarge5ForCausalLM"
     layouts = layer._mixed_expert_layouts()
     assert (layouts is not None) == mixed
     hi, ho, dims, aux = layer._cpu_projection_config(0, layouts is not None)
     assert hi == ho == 128
-    if mixed:
+    if not streamed:
         assert dims is None and aux is None
     else:
         assert dims["u"] == (128, 128, 2)
         assert len(aux["svh_d"]) == 2 and aux["bias_u"] is None
+        if mixed:
+            assert dims["mixed"] == [((128, 128, 2), (128, 128, k)) for k in (2, 1.5)]
+        else:
+            assert "mixed" not in dims

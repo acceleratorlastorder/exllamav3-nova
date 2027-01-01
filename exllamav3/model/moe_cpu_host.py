@@ -872,6 +872,15 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # expert's weights. The parent quiesces (full sync, ring drained) before sending an
         # install, so the workers never observe a torn write
         layer_views = []
+        layer_acts = []
+
+        def make_layer(g, u, d, act):
+            return cext.exl3_moe_cpu_make_layer(
+                [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
+                [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
+                [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
+                biases(g), biases(u), biases(d), *act, 1 if swz else 0,
+            )
 
         # The pipe is drained by its own thread into a queue: the parent registers layers as
         # fast as it loads its own, and a send that had to wait for a child busy rehoming the
@@ -943,14 +952,9 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     pending = rehome_pool.submit(rehome_experts, bg, bu, bd)
                 if pending is not None:
                     collect(pending)
-                cext.exl3_moe_cpu_make_layer(
-                    [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
-                    [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
-                    [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
-                    biases(g), biases(u), biases(d),
-                    spec["activation"], spec["act_limit"], spec["act_limit2"],
-                    1 if swz else 0,
-                )
+                act = spec["activation"], spec["act_limit"], spec["act_limit2"]
+                make_layer(g, u, d, act)
+                layer_acts.append(act)
                 layer_views.append((g, u, d))
                 if debug:
                     print(f" -- worker: layer {len(layer_views) - 1}: waited {t_wait * 1000:.0f} ms for the spec, "
@@ -968,6 +972,14 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 conn.send(("ok", blocks if pinned else None, auxlocs if pinned else None))
             elif msg[0] == "start":
                 shm_name, layout = msg[1], msg[2]
+                # The stager sizes every matrix from the first expert in its layer.
+                # Alias the same tensors in homogeneous groups without copying them.
+                for handle, (li, ids) in enumerate(layout.get("stage_views", ()), len(layer_views)):
+                    g, u, d = layer_views[li]
+                    alias = make_layer([g[e] for e in ids] if g else [],
+                                       [u[e] for e in ids], [d[e] for e in ids], layer_acts[li])
+                    if alias != handle:
+                        raise RuntimeError("CPU expert staging handle mismatch")
                 break
             elif msg[0] == "quit":
                 return
@@ -1419,22 +1431,19 @@ class MoeCpuHost:
             interm_fp32 = interm_fp32,      # resident experts' gate/up output dtype (BlockSparseMLP interm_dtype)
         )
         if proj_dims is not None:
-            # Deterministic per-expert byte layout (gate, up, down), mirrored by the worker's
-            # stage function
-            def tb(d):
-                k, n, K = d
-                return (k // 16) * (n // 16) * int(16 * K) * 2
-            gb = tb(proj_dims["g"]) if proj_dims.get("g") else 0
-            ub, db = tb(proj_dims["u"]), tb(proj_dims["d"])
-            spec["proj_bytes"] = (gb, ub, db)
-            spec["expert_bytes"] = gb + ub + db
+            from .moe_mixed import packed_sizes, add_layouts
+            if "mixed" in proj_dims:
+                add_layouts(spec, proj_dims["mixed"])
+            else:
+                spec["proj_bytes"] = packed_sizes(proj_dims)
+                spec["expert_bytes"] = sum(spec["proj_bytes"])
         self.specs.append(spec)
         self.live_layers += 1
         idx = len(self.specs) - 1
         self.by_key[key] = idx
         if aux is not None:
             self.aux[idx] = aux
-        self._send_queue.put(("layer", {k: v for k, v in spec.items() if k != "proj_dims"}))
+        self._send_queue.put(("layer", {k: v for k, v in spec.items() if k not in ("proj_dims", "variants")}))
         return idx
 
     def commit_module(self, module_key):
@@ -1549,6 +1558,8 @@ class MoeCpuHost:
         # Per-device CUDA state for the streamed-prefill path (copy stream, VRAM ring, events)
         self.sstate = {}
 
+        from .moe_mixed import stage_views
+        self.layout["stage_views"] = stage_views(self.specs)
         self._send_queue.put(("start", self.shm.name, self.layout))
 
         import time
@@ -1835,7 +1846,7 @@ class MoeCpuHost:
         the layout the CPU kernel tier wants per bitrate (exl3_moe_cpu_swizzle_group /
         exl3_moe_cpu_planar_layout, the same rule the child loader and expert replacement
         apply), and the GPU kernels only read native order, so every packed projection is
-        restored after its DMA. Rates are fixed per layer, so the policy is cached on the spec;
+        restored after its DMA. Cache the policy on the corresponding projection layout;
         a layer with nothing packed reads vram_slots directly (no ring, no copy pass)"""
         lay = spec.get("stream_layout")
         if lay is None:
@@ -2220,14 +2231,15 @@ class MoeCpuHost:
                 time.sleep(0.0002)
             job = self.v_stage_jobs[stail % MOE_STAGE_RING]
             _set_job_seq(job, seq)
-            job[1] = layer_idx
+            job[1] = spec.get("stage_handle", layer_idx)
             job[2] = len(batch)
             job[3] = 0
             job[4] = ws
             job[5] = 1    # MOE_JOB_KIND_STAGE
             job[6] = self.wslot_prev_seq[ws] & 0xFFFFFFFF
+            stage_map = spec.get("stage_map")
             for bi, e in enumerate(batch):
-                job[7 + bi] = e
+                job[7 + bi] = stage_map[e] if stage_map is not None else e
             self.v_stage_tail[0] = stail + 1
             self.wslot_prev_seq[ws] = seq
 
@@ -2325,23 +2337,29 @@ class MoeCpuHost:
             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
         ) else 0
 
-    def _stream_recon_layer(self, st, layer_idx, spec, aux, device):
-        """Batched reconstruct tier state for a streamed layer, built once per (device,
-        layer); None when disabled or the experts carry biases (a batched add would be needed)"""
+    def _stream_recon_layer(self, st, layer_idx, spec, aux, device, variant = None):
+        """Batched reconstruction state per device, layer and packed projection layout."""
         if not self.batch_recon or any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d")):
             return None
-        recon = st["recon"].get(layer_idx)
+        pd = (variant or spec)["proj_dims"]
+        cache_key = (layer_idx, pd["u"], pd["d"]) if "variants" in spec else layer_idx
+        recon = st["recon"].get(cache_key)
         if recon is None:
             from ..modules.moe_batch_recon import BatchReconLayer
-            pd = spec["proj_dims"]
             gated = pd.get("g") is not None
-            scales = {p: (aux["suh_" + p], aux["svh_" + p])
-                      for p in (("g", "u", "d") if gated else ("u", "d"))}
+            # Unfolded reconstruction stacks one table for the entire CPU slice.
+            # Reuse it across bitrates. Folded reconstruction uses pointers instead.
+            scales = aux.get("stacked_scales") or {
+                p: (aux["suh_" + p], aux["svh_" + p])
+                for p in (("g", "u", "d") if gated else ("u", "d"))
+            }
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
                 spec["activation"], spec["act_limit"], device, scales,
                 act_limit2 = spec["act_limit2"])
-            st["recon"][layer_idx] = recon
+            if "variants" in spec and not recon.folded:
+                aux["stacked_scales"] = recon.scales
+            st["recon"][cache_key] = recon
         return recon
 
     def _stream_fused_bufs(self, st, spec, device):
@@ -2381,6 +2399,8 @@ class MoeCpuHost:
         fixed += (rows + 1) * h * 4 + rows * h * 4 + (rows + 1) * hi * 2 + A * 32
         with torch.cuda.device(device):
             bufs = self._device_buffers(device, spec)
+            for variant in spec.get("variants", ()):
+                self._device_buffers(device, variant)
             if self._stream_fused_t(spec, aux, h):
                 self._stream_fused_bufs(bufs, spec, device)
             recon = self._stream_recon_layer(bufs, layer_idx, spec, aux, device)
@@ -2463,8 +2483,14 @@ class MoeCpuHost:
                 if not getattr(self, "_nova_group_seen", False):
                     print("Nova SM86 active | size grouped streamed experts", flush=True)
                     self._nova_group_seen = True
-        batches = [ordered_streamed[i0 : i0 + per_slot]
-                   for i0 in range(0, len(ordered_streamed), per_slot)]
+        formats = None
+        if "variants" in spec:
+            from .moe_mixed import plan_batches
+            batches, formats = plan_batches(spec["variants"], streamed, counts_h,
+                                            self.wslot_size, self.batch_experts)
+        else:
+            batches = [ordered_streamed[i0 : i0 + per_slot]
+                       for i0 in range(0, len(ordered_streamed), per_slot)]
 
         state = dict(
             layer_idx = layer_idx, y = y, spec = spec, st = st, counts_h = counts_h,
@@ -2473,21 +2499,27 @@ class MoeCpuHost:
             aux = aux, pd = pd, gb = gb, ub = ub, db = db, exp_b = exp_b,
             gated = gated, abort = abort, blocks = blocks, pinned_chunks = pinned_chunks,
             layout = layout, restore = restore, fused_t = fused_t,
-            batches = batches, prefetched_ws = [], next_enqueue = 0,
+            batches = batches, formats = formats, prefetched_ws = [], next_enqueue = 0,
         )
         if not defer_dma:
             self.start_prefill_dma(state)
         return state
 
+    def _enqueue_prefill_batch(self, state, index):
+        desc = state["formats"][index] if state.get("formats") else state["spec"]
+        gb, ub, _ = desc["proj_bytes"]
+        layout, restore = self._stream_layout(desc)
+        return self._enqueue_stream_batch_dma(
+            state["layer_idx"], state["batches"][index], state["st"], desc, state["y"].device,
+            state["blocks"], state["pinned_chunks"], desc["expert_bytes"], gb, ub,
+            desc["proj_dims"], layout, restore, state["abort"])
+
     def start_prefill_dma(self, state):
         """Fill the initial weight window once, honoring the existing slot events."""
         if state["next_enqueue"]:
             return
-        for batch in state["batches"][:self.num_wslots]:
-            ws = self._enqueue_stream_batch_dma(
-                state["layer_idx"], batch, state["st"], state["spec"], state["y"].device,
-                state["blocks"], state["pinned_chunks"], state["exp_b"], state["gb"], state["ub"],
-                state["pd"], state["layout"], state["restore"], state["abort"])
+        for index in range(min(len(state["batches"]), self.num_wslots)):
+            ws = self._enqueue_prefill_batch(state, index)
             state["prefetched_ws"].append(ws)
             state["next_enqueue"] += 1
 
@@ -2512,9 +2544,6 @@ class MoeCpuHost:
         gb, ub = state["gb"], state["ub"]
         exp_b = state["exp_b"]
         gated = state["gated"]
-        abort = state["abort"]
-        blocks = state["blocks"]
-        pinned_chunks = state["pinned_chunks"]
         layout = state["layout"]
         restore = state["restore"]
         fused_t = state["fused_t"]
@@ -2543,6 +2572,13 @@ class MoeCpuHost:
                 fbufs = self._stream_fused_bufs(st, spec, y.device)
 
             for bidx, batch in enumerate(batches):
+                if state.get("formats"):
+                    variant = state["formats"][bidx]
+                    pd = variant["proj_dims"]
+                    gb, ub, _ = variant["proj_bytes"]
+                    exp_b = variant["expert_bytes"]
+                    layout, restore = self._stream_layout(variant)
+                    recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device, variant)
                 ws = ws_queue[bidx]
                 torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
                 vslot = st["native_slots"][ws] if restore else st["vram_slots"][ws]
@@ -2686,9 +2722,7 @@ class MoeCpuHost:
 
                 # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
                 if next_enq < len(batches):
-                    nws = self._enqueue_stream_batch_dma(
-                        layer_idx, batches[next_enq], st, spec, y.device, blocks, pinned_chunks,
-                        exp_b, gb, ub, pd, layout, restore, abort)
+                    nws = self._enqueue_prefill_batch(state, next_enq)
                     ws_queue.append(nws)
                     next_enq += 1
 

@@ -1,16 +1,63 @@
 """Load the Mistral 5 Flash text checkpoint, run two greedy checks and unload it."""
 
 import argparse
+import json
+import os
+from pathlib import Path
 import time
+
+
+def configure_3090():
+    # The worker reads these at import time. Keep changes local to this process.
+    os.environ.update(
+        EXL3_NOVA_FLASH_STREAM = "1",
+        EXL3_MOE_CPU_FRACTIONAL_SWIZZLE = "1",
+        EXL3_MOE_CPU_TIER = "avx2_sk",
+        EXL3_MOE_STREAM_T = "4",
+        EXL3_MOE_CPU_SLOTS = "8",
+        EXL3_MOE_CPU_WSLOTS = "3",
+        EXL3_MOE_CPU_WSLOT_MB = "48",
+        EXL3_MOE_RECON_PAD = "1.5",
+    )
+
+
+def matches_placement(mask, config, cpu_experts):
+    # Native shortcut experts are keyed by the mixer sublayer in the checkpoint.
+    keys = {f"layers.{spec['mixer_sublayer_idx']}" for spec in config.layer_specs if spec["ffn_type"] == "moe"}
+    return isinstance(mask, dict) and set(mask) == keys and all(
+        isinstance(m, list) and len(m) == config.moe_num_experts and
+        all(v in (0, 1) for v in m) and sum(m) == config.moe_num_experts - cpu_experts for m in mask.values())
 
 
 def main():
     parser = argparse.ArgumentParser(description = __doc__)
     parser.add_argument("model_dir")
-    parser.add_argument("--cpu-experts", type = int, default = 464)
-    parser.add_argument("--threads", type = int, default = 12)
+    parser.add_argument("--fast-3090", action = "store_true",
+                        help = "Use grouped Flash streaming, pinned arena and the Ryzen 5950X preset")
+    parser.add_argument("--cpu-experts", type = int)
+    parser.add_argument("--threads", type = int)
+    parser.add_argument("--chunk", type = int)
     parser.add_argument("--context", type = int, default = 16384)
+    parser.add_argument("--placement", type = Path, help = "Load a static Flash placement mask")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--benchmark", action = "store_true", help = "Measure uncached 512 to 8192 token prompts")
+    modes.add_argument("--save-placement", type = Path, help = "Write a new mask using the warm-up or --calibration")
+    parser.add_argument("--calibration", type = Path, help = "UTF-8 sample for --save-placement")
     args = parser.parse_args()
+    if args.fast_3090:
+        configure_3090()
+    if args.cpu_experts is None:
+        args.cpu_experts = 480 if args.fast_3090 else 464
+    if args.threads is None:
+        args.threads = 14 if args.fast_3090 else 12
+    if args.chunk is None:
+        args.chunk = 4096 if args.fast_3090 else 512
+    if not 0 < args.chunk <= args.context or (args.benchmark and args.context < 8192 + 64):
+        parser.error("Choose a positive chunk within the context and allow at least 8256 tokens for --benchmark")
+    if args.calibration and not args.save_placement:
+        parser.error("Use --calibration with --save-placement")
+    if args.save_placement and (not args.fast_3090 or args.save_placement.exists()):
+        parser.error("Use --fast-3090 and a new path for --save-placement")
 
     import torch
     from exllamav3 import Cache, Config, Generator, GreedySampler, Model, Tokenizer
@@ -20,12 +67,27 @@ def main():
         parser.error("Expected a MistralLarge5ForCausalLM checkpoint")
     if not 0 < args.cpu_experts < config.moe_num_experts or args.threads < 1:
         parser.error("Select a positive worker count and leave at least one expert on each device")
+    if args.placement:
+        mask = json.loads(args.placement.read_text(encoding = "utf-8"))
+        if not matches_placement(mask, config, args.cpu_experts):
+            parser.error("Placement does not match the checkpoint and requested expert split")
+        os.environ["EXL3_MOE_CPU_SPLIT_STATS"] = str(args.placement)
     config.infer_params.moe_cpu_split = args.cpu_experts
     config.infer_params.moe_cpu_offload = 0
     config.infer_params.moe_cpu_threads = args.threads
-    config.infer_params.moe_cpu_pinned_arena = False
+    config.infer_params.moe_cpu_pinned_arena = args.fast_3090
     tokenizer = Tokenizer.from_config(config)
     model = Model.from_config(config)
+    if args.save_placement or args.benchmark:
+        from nova.checks.flash_bench import benchmark, calibrate, inventory
+    if args.save_placement:
+        if args.calibration:
+            sample = model.default_chat_prompt(args.calibration.read_text(encoding = "utf-8"))
+            ids = tokenizer.encode(sample, encode_special_tokens = True)
+        else:
+            ids = inventory(tokenizer, "Amber", 512)
+        if not 64 <= ids.shape[-1] <= args.context - 2:
+            parser.error("Calibration must have at least 64 tokens and fit the context with two tokens to spare")
     cache = Cache(model, args.context, max_batch_size = 1, recurrent_dtype = torch.float32)
     checks = [
         ("What is the capital of France? Reply with only the city name.", "Paris"),
@@ -37,18 +99,25 @@ def main():
         try:
             print(f"Loading {config.architecture} on {torch.cuda.get_device_name(0)}", flush = True)
             started = time.monotonic()
-            model.load(device = "cuda:0", max_batch_size = 1, max_chunk_size = 512)
+            model.load(device = "cuda:0", max_batch_size = 1, max_chunk_size = args.chunk)
             blocks = model.modules[model.first_block_idx:model.last_kv_module_idx + 1]
             layers = [b.mlp for b, spec in zip(blocks, config.layer_specs, strict = True)
                       if spec["ffn_type"] == "moe"]
             resident = config.moe_num_experts - args.cpu_experts
             if not layers or any(m.cpu_split_first != resident for m in layers):
                 raise RuntimeError("The requested expert split was not applied to every MoE layer")
+            if args.fast_3090 and any(not m.support_quant_paths or m._split_dynamic or
+                                      "variants" not in m.cpu_host.specs[m.cpu_layer_idx] for m in layers):
+                raise RuntimeError("The fast preset requires mixed CPU rates and uniform GPU rates on every layer")
             print(f"Loaded in {time.monotonic() - started:.1f} s, {len(layers)} MoE layers, "
                   f"{resident} GPU / {args.cpu_experts} CPU per layer, "
                   f"{sum(m.support_quant_paths for m in layers)} with uniform GPU rates", flush = True)
             generator = Generator(model = model, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
-                                  max_chunk_size = 512, recurrent_cache_size = 512 * 1024**2)
+                                  max_chunk_size = args.chunk, recurrent_cache_size = 512 * 1024**2)
+            if args.save_placement:
+                calibrate(generator, layers, ids, args.save_placement)
+            if args.benchmark:
+                benchmark(generator, tokenizer)
             for prompt, expected in checks:
                 answer, stats = generator.generate(
                     prompt = model.default_chat_prompt(prompt), encode_special_tokens = True,
