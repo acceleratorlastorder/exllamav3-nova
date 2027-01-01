@@ -885,6 +885,8 @@ class BlockSparseMLP_CPU:
 
     def cpu_unload(self):
         if self.cpu_split_first is not None:
+            if self._flash_cache is not None:
+                self._flash_cache.discard_refresh()
             host = getattr(self, "cpu_host", None)
             if host is not None:
                 # The generator waits on the compute stream only: a pass's transfers can still be running
@@ -932,11 +934,8 @@ class BlockSparseMLP_CPU:
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks."""
         self._split_prefill_gpu_counts = None
-        if self._flash_cache is not None and self._flash_cache.pending is not None:
-            # The prior pass recorded the last event on this device's promotion
-            # stream. Neither the old nor the new owner can be used until it lands.
-            torch.cuda.current_stream(self.device).wait_event(self._flash_cache.pending)
-            self._flash_cache.pending = None
+        if self._flash_cache is not None:
+            self._flash_cache.before_submit(self.cpu_host, bsz)
         if self._split_map is not None and self._flash_cache is None:
             self._split_submit_rows = bsz
             self._split_swap_tick()

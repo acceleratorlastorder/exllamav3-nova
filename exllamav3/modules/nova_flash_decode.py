@@ -1,4 +1,4 @@
-"""Single-row Flash shortcut with live attention, CPU work and expert placement."""
+"""Flash residuals and single-token MoE overlap with live attention and placement."""
 import ctypes
 from functools import cache
 import os
@@ -131,25 +131,31 @@ class _Plan:
         return self.out
 
 
-def _checked(y, x):
-    if y.dtype != torch.float or y.shape != _shape or y.device != x.device or not y.is_contiguous():
+def _checked(y, x, shape = _shape):
+    if y.dtype != torch.float or y.shape != shape or y.device != x.device or not y.is_contiguous():
         raise RuntimeError("Unexpected Flash shortcut output")
     return y.data_ptr()
 
 
-def shortcut(b, x, params):
-    m = b.mlp
-    if (getattr(m, "_flash_cache", None) is None or x.shape != (1, 1, 3, 5632) or not x.is_cuda
-            or x.dtype != torch.float or not x.is_contiguous() or x.device.index != torch.cuda.current_device()
-            or params.get("prefill") or params.get("backend") is not None or params.get("export_state_layers")
+def _can_run(b, x, params):
+    if (not x.is_cuda or x.dtype != torch.float or not x.is_contiguous()
+            or x.device.index != torch.cuda.current_device()):
+        return False
+    return not (params.get("prefill") or params.get("backend") is not None or params.get("export_state_layers")
             or params.get("export_state_norm_keys") or "hc_pending" in params or "resid_pending" in params
             or params.get("use_lora") or params.get("activate_all_experts") or params.get("autosplit_measure")
             or params.get("tp_warmup") or params.get("reconstruct") or params.get("moe_affinity") is not None
             or "capture" in params or "capture_sens" in params or "quant_preserve" in params
             or "ovr" in params or "q_mlp_slice" in params or "forward" in b.__dict__
-            or m._lora_epoch != lora_epoch.value or not torch.is_inference_mode_enabled()
+            or not torch.is_inference_mode_enabled()
             or torch.are_deterministic_algorithms_enabled() or torch.is_autocast_enabled()
-            or torch.cuda.is_current_stream_capturing()):
+            or torch.cuda.is_current_stream_capturing())
+
+
+def shortcut(b, x, params):
+    m = b.mlp
+    if (getattr(m, "_flash_cache", None) is None or x.shape != (1, 1, 3, 5632)
+            or m._lora_epoch != lora_epoch.value or not _can_run(b, x, params)):
         return None
 
     stream = torch._C._cuda_getCurrentRawStream(x.device.index)
@@ -187,4 +193,75 @@ def shortcut(b, x, params):
          m.forward(plan.pre, params, prepare_shared = attention))
     if write(stream, ptr, _checked(y, x), mlp._w.data_ptr(), mlp._gamma.data_ptr()):
         raise RuntimeError("Nova Flash shortcut write failed")
+    return x
+
+
+@cache
+def _row_kernels():
+    p, f, i = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
+    read = bind("flash_residual", "nova_flash_rows_read", [p] * 5 + [f] + [p] * 3 + [i], optional = True)
+    update = bind("flash_residual", "nova_flash_rows_update", [p] * 8 + [f, i], optional = True)
+    write = bind("flash_residual", "nova_flash_rows_write", [p] * 5 + [i], optional = True)
+    return (read, update, write) if read and update and write else None
+
+
+def _plain_block(b, device):
+    if (type(b.config).__name__ != "MistralLarge5Config" or b.device != device
+            or b.hc_enter or b.hc_leave or b.out_dtype not in (None, torch.float)
+            or b.layer_scalar_f is not None or b.attn_resid_scalar is not None or b.mlp_resid_scalar is not None
+            or b.attn_post_norm is not None or b.mlp_post_norm is not None or b.alt_mlp_norm is not None
+            or type(b.attn).__name__ != "GatedDeltaNet" or b.attn.tp_reduce or b.attn.device != device
+            or b.attn.out_dtype != torch.float or b.attn_norm is None or "forward" in b.attn.__dict__
+            or not _lane_ok(b.attn_hc, device, True) or not _norm_ok(b.attn_norm, device, b.attn_norm.rms_norm_eps)
+            or torch.version.hip is not None or torch.cuda.get_device_capability(device) != (8, 6)):
+        return False
+    return (b.mlp is None or (
+        type(b.mlp).__name__ == "MLP" and b.mlp.device == device and not b.mlp.tp_reduce
+        and b.mlp.out_dtype == torch.float and "forward" not in b.mlp.__dict__
+        and _lane_ok(b.mlp_hc, device, True) and _norm_ok(b.mlp_norm, device, b.attn_norm.rms_norm_eps)
+    ))
+
+
+def wide_block(b, x, params):
+    """Keep normal sublayer calls. Collapse FP32 streams directly into the normalized FP16 inputs."""
+    if (x.ndim != 4 or x.shape[0] != 1 or x.shape[2:] != (3, 5632)
+            or not 1 <= x.shape[1] <= 65535 or not _can_run(b, x, params)):
+        return None
+    alt = b.alt_mlp_hc
+    if alt is not None:
+        if (x.shape[1] == 1 or getattr(b.mlp, "_flash_cache", None) is None
+                or b.mlp._lora_epoch != lora_epoch.value or not _eligible(b, x.device)):
+            return None
+    elif not _plain_block(b, x.device):
+        return None
+    kernels = _row_kernels()
+    if kernels is None:
+        return None
+    read, update, write = kernels
+    stream = torch._C._cuda_getCurrentRawStream(x.device.index)
+    rows = x.shape[1]
+    shape = (1, rows, 5632)
+    a = b.attn_hc
+    eps = b.attn_norm.rms_norm_eps
+    z = x.new_empty(shape, dtype = torch.half)
+    extra = (None, None, None)
+    if alt is not None:
+        pre = torch.empty_like(z)
+        extra = (alt._alpha.data_ptr(), b.alt_mlp_norm.weight.data_ptr(), pre.data_ptr())
+    ptr = x.data_ptr()
+    if read(stream, ptr, a._alpha.data_ptr(), b.attn_norm.weight.data_ptr(), z.data_ptr(), eps, *extra, rows):
+        raise RuntimeError("Nova Flash row read failed")
+    y = b.attn.forward(z, params)
+    if b.mlp is not None:
+        mlp = b.mlp_hc
+        if update(stream, ptr, _checked(y, x, shape), a._w.data_ptr(), a._gamma.data_ptr(),
+                  mlp._alpha.data_ptr(), b.mlp_norm.weight.data_ptr(), z.data_ptr(), eps, rows):
+            raise RuntimeError("Nova Flash row update failed")
+        if alt is not None:
+            params["residual"] = pre
+        del y
+        y = b.mlp.forward(z, params)
+        a = mlp
+    if write(stream, ptr, _checked(y, x, shape), a._w.data_ptr(), a._gamma.data_ptr(), rows):
+        raise RuntimeError("Nova Flash row write failed")
     return x

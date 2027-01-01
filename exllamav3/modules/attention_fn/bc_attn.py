@@ -50,6 +50,7 @@ while building the path raise.
 """
 
 bc_attn_enable = os.environ.get("EXL3_BC_ATTN", "1") != "0"
+_flash_dsa = os.environ.get("EXL3_NOVA_FLASH_DSA") == "1"
 # The 1.7.6 wheel bakes the score stride into the compiled kernel and
 # supplies one fewer launch argument, even when the scores fit statically.
 _dynamic_scores_abi = getattr(ext, "HAS_QSA_DYNAMIC_SCORES", False) or (
@@ -342,6 +343,7 @@ class BCAttn:
         # step (both regimes), so the caller must not also run the eager plane upkeep
         self.qsa = qsa_layer is not None
         self.qsa_dsa = False
+        self.expanded_dsa_query = False
         if self.qsa:
             from ..qsa_indexer import DSAIndexer
             idx = module.qsa_indexer
@@ -362,6 +364,15 @@ class BCAttn:
                     if idx.k_norm.bias is not None else None
                 )
                 dsa_wq_w = self._fp16_gate_weight(idx.wq_b)
+                if dsa_wq_w is None:
+                    # _qsa_module_eligible has checked this exact Flash layout.
+                    # The BC retains the expanded weight for this cache layer.
+                    # The EXL3 projection remains intact for eager and prefill.
+                    dsa_wq_w = idx.wq_b.inner.get_weight_tensor().contiguous()
+                    if (dsa_wq_w.dtype != torch.half or dsa_wq_w.device != self.device
+                            or dsa_wq_w.shape != (5632, 1024)):
+                        raise RuntimeError("Unexpected Flash DSA query weight")
+                    self.expanded_dsa_query = True
                 dsa_wk_w = self._fp16_gate_weight(idx.wk)
                 dsa_weights_w = self._fp16_gate_weight(idx.weights_proj)
                 for name, t in (("dsa_q_in_norm_w", dsa_q_in_norm_w), ("dsa_q_in_norm_b", dsa_q_in_norm_b),
@@ -1062,6 +1073,12 @@ class BCAttn:
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
+        # Compiling a separate attention graph for each short prompt costs
+        # more than it saves. Keep Flash's prompt and verification projections
+        # on the quantized path. Both paths update the same indexer planes.
+        if self.expanded_dsa_query and (bsz != 1 or q_len != 1):
+            return None
+
         # QSA regime: dense below the sparse threshold (top-k cannot exclude anything there, so
         # dense attention is exact), gathered sparse above it. Sparse slots are decode-only;
         # other shapes fall back to the eager path, which maintains the planes identically
@@ -1117,6 +1134,22 @@ class BCAttn:
         return y
 
 
+def _flash_dsa_eligible(m, idx):
+    """The SM86 Flash preset can afford one 11 MiB FP16 query matrix per attention layer."""
+    if (not _flash_dsa or type(m.config).__name__ != "MistralLarge5Config"
+            or torch.version.hip is not None or torch.are_deterministic_algorithms_enabled()
+            or m.tp_reduce or (m.hidden_size, idx.n_heads, idx.head_dim) != (5632, 8, 128)):
+        return False
+    proj = idx.wq_b
+    if not BCAttn._has_bc(proj):
+        return False
+    q = proj.inner
+    return (q.K == 6 and q.bias is None and q.su is None and q.sv is None
+            and (q.in_features, q.out_features, proj.out_features_unpadded) == (5632, 1024, 1024)
+            and "forward" not in proj.__dict__ and q.trellis.is_cuda and q.trellis.device == m.device
+            and torch.cuda.get_device_capability(m.device) == (8, 6))
+
+
 def _qsa_module_eligible(m):
     """QSA/DSA-indexer requirements (Qwen3.8-Flash-Next QSAIndexer and NemoChonk DSAIndexer).
     A module WITH an indexer must be fully armable or the BC path declines outright: an unarmed
@@ -1143,7 +1176,7 @@ def _qsa_module_eligible(m):
             idx.head_dim % 8 == 0 and
             idx.q_input_norm.weight is not None and
             idx.k_norm.weight is not None and
-            BCAttn._fp16_gate_weight(idx.wq_b) is not None and
+            (BCAttn._fp16_gate_weight(idx.wq_b) is not None or _flash_dsa_eligible(m, idx)) and
             BCAttn._fp16_gate_weight(idx.wk) is not None and
             BCAttn._fp16_gate_weight(idx.weights_proj) is not None
         )

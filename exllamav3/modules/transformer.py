@@ -13,8 +13,11 @@ from ..util import profile_opt
 import os
 _fused_decode = os.getenv("EXL3_NEMO_FUSED_DECODE","0") == "1"
 _flash_decode = os.getenv("EXL3_NOVA_FLASH_DECODE") == "1"
+_flash_wide = os.getenv("EXL3_NOVA_FLASH_WIDE") == "1"
 if _flash_decode:
     from .nova_flash_decode import shortcut as flash_shortcut
+if _flash_wide:
+    from .nova_flash_decode import wide_block
 if _fused_decode:
     from .nemo_decode import short_block
 
@@ -170,6 +173,10 @@ class TransformerBlock(Module):
 
         if _flash_decode and self.alt_mlp_hc is not None and x.shape[1] == 1 and out_dtype in (None, torch.float):
             short = flash_shortcut(self, x, params)
+            if short is not None:
+                return short
+        elif _flash_wide and self.attn_hc is not None and out_dtype in (None, torch.float):
+            short = wide_block(self, x, params)
             if short is not None:
                 return short
         if (_fused_decode and self.attn_hc is not None and 1 <= x.shape[1] <= 8

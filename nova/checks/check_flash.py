@@ -33,6 +33,9 @@ def configure_3090(adaptive = False, turbo = False):
             EXL3_MOE_RECON_FOLDED = "1",
         )
     if turbo:
+        os.environ.setdefault("EXL3_NOVA_FLASH_WIDE", "1")
+        os.environ.setdefault("EXL3_NOVA_FLASH_DSA", "1")
+        os.environ.setdefault("EXL3_NOVA_FLASH_ASYNC", "1")
         os.environ.update(
             EXL3_NOVA_FLASH_ROUTE = "1",
             EXL3_NOVA_FLASH_GEMV = "1",
@@ -155,6 +158,17 @@ def main():
                     plans = [m._flash_decode[1] for m in layers if getattr(m, "_flash_decode", None)]
                     print(f"Flash shortcut active on {sum(p is not None for p in plans)}/{len(layers)} layers, "
                           f"{sum(p is not None and p.ready for p in plans)} using CUDA graphs", flush = True)
+                    from exllamav3.modules import nova_flash_decode as fd, transformer
+                    dsa = [b.attn for b in blocks if getattr(b.attn, "qsa_indexer", None) is not None]
+                    def slot_count(regime):
+                        return sum(any((1, 1, regime) in getattr(plan, "slot_widths", {})
+                                       for plan in a.bc_attn.values()) for a in dsa)
+
+                    wide = transformer._flash_wide and fd._row_kernels() is not None
+                    queued = sum(m._flash_cache.queue is not None for m in layers)
+                    print(f"DSA decode slots dense {slot_count(0)}/{len(dsa)}, sparse {slot_count(1)}/{len(dsa)}, "
+                          f"wide residual kernels available {wide}, "
+                          f"async refresh {queued}/{len(layers)}", flush = True)
                 if args.adaptive_3090:
                     fills = sum(m._flash_cache.fills for m in layers)
                     if not fills:

@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+from collections import deque
 from copy import copy
 from functools import cache
 from itertools import groupby
@@ -129,6 +130,18 @@ class PromptCache:
         self.refresh = max(0, int(os.environ.get("EXL3_NOVA_FLASH_REFRESH", "0")))
         self.pending = None
         self.steps = self.promotions = 0
+        self.queued = False
+        self.queue = None
+        if (self.refresh and os.environ.get("EXL3_NOVA_FLASH_ASYNC") == "1"
+                and self.device_map.is_cuda and torch.version.hip is None):
+            # Share a bounded FIFO only within this worker and device. Histograms
+            # are small (2 KiB per Flash layer). Keep one pinned slot per layer.
+            host = layer.cpu_host
+            self.layer_idx = layer.cpu_layer_idx
+            self.snapshot = torch.empty(self.device_map.numel(), device = "cpu", dtype = torch.float, pin_memory = True)
+            self.ready = torch.cuda.Event()
+            queues = vars(host).setdefault("_flash_refresh_queues", {})
+            self.queue = queues.setdefault(self.device_map.device, deque())
 
     def plan(self, gpu, cpu, batches):
         # A cache hit is represented by its GPU slot. Only consider replacements
@@ -190,10 +203,43 @@ class PromptCache:
         # so the whole model never starts a large transfer at a single step.
         if self.steps < 8 or (self.steps - 8) % self.refresh != idx % self.refresh:
             return
-        # Reading the counts also completes this layer's GPU weight reads.
-        # Subsequent layers can run while the promotion stream copies weights.
-        hist = layer._split_hist[self.offset:].tolist()
+        if self.queue is None:
+            hist = layer._split_hist[self.offset:].tolist()
+            layer._split_hist.mul_(0.5)
+            self._promote(host, idx, hist)
+            return
+        # Snapshot after the GPU's last read of the old resident weights. Let
+        # two more scheduled layers submit work before waiting on that copy.
+        self.snapshot.copy_(layer._split_hist, non_blocking = True)
         layer._split_hist.mul_(0.5)
+        self.ready.record(torch.cuda.current_stream(self.device_map.device))
+        self.queued = True
+        self.queue.append(self)
+        if len(self.queue) > 2:
+            self.queue.popleft()._finish_refresh(host)
+
+    def _finish_refresh(self, host):
+        self.ready.synchronize()
+        self.queued = False
+        self._promote(host, self.layer_idx, self.snapshot[self.offset:].tolist())
+
+    def before_submit(self, host, rows):
+        # A short run or a transition to prefill may leave fewer than two
+        # snapshots in the queue. Publish before translating the next ids.
+        if self.queued or (rows != 1 and self.queue):
+            while self.queue:
+                self.queue.popleft()._finish_refresh(host)
+        if self.pending is not None:
+            torch.cuda.current_stream(self.device_map.device).wait_event(self.pending)
+            self.pending = None
+
+    def discard_refresh(self):
+        if self.queued:
+            self.queue.remove(self)
+            self.ready.synchronize()
+            self.queued = False
+
+    def _promote(self, host, idx, hist):
         for _, slot, expert in self.decode_plan(hist):
             if host.promote_ready(idx, expert):
                 self.pending = host.promote_expert(idx, expert, (None, *self.linears[slot]))

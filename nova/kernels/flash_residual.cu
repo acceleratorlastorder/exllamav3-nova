@@ -1,4 +1,4 @@
-// Single-token Flash shortcut. The router and attention independently read
+// Flash shortcut. The router and attention independently read
 // three FP32 streams. Only the shared experts need the attention update.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -14,7 +14,7 @@ __device__ __forceinline__ float update(float x, float y, float gain, float weig
     return __fadd_rn(__fmul_rn(x, gain), __fmul_rn(y, weight));
 }
 
-// Two independent blocks on entry, one on the attention update. Match
+// One or two blocks per row on entry, one on the attention update. Match
 // norm.cu's four adjacent elements per thread, then four 4096 columns on.
 template<bool add>
 __global__ __launch_bounds__(threads) void mix(float* x, const float* y, const float* w, const float* gain,
@@ -27,6 +27,9 @@ __global__ __launch_bounds__(threads) void mix(float* x, const float* y, const f
         weight = alt_weight;
         out = pre;
     }
+    x += blockIdx.y * (3 * width);
+    out += blockIdx.y * width;
+    if constexpr (add) y += blockIdx.y * width;
     const int t = threadIdx.x, lane = t & 31;
     float v[8], sum = 0.f;
     #pragma unroll
@@ -65,6 +68,8 @@ __global__ __launch_bounds__(threads) void mix(float* x, const float* y, const f
 
 __global__ void finish(float* x, const float* y, const float* w, const float* gain)
 {
+    x += blockIdx.y * (3 * width);
+    y += blockIdx.y * width;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int stream = i / width;
     x[i] = update(x[i], y[i % width], gain[stream], w[stream]);
@@ -91,5 +96,34 @@ NOVA_EXPORT int nova_flash_write(cudaStream_t stream, float* x, const float* y, 
 {
     if (!x || !y || !w || !gain) return -1;
     finish<<<3 * width / 256, 256, 0, stream>>>(x, y, w, gain);
+    return cudaPeekAtLastError();
+}
+
+// Keep the original single-token ABI for the captured MoE path and older hosts.
+NOVA_EXPORT int nova_flash_rows_read(cudaStream_t stream, float* x, const float* alpha, const bf16* weight,
+                                     half* out, float eps, const float* alt, const bf16* alt_weight,
+                                     half* pre, int rows)
+{
+    if (!x || !alpha || !weight || !out || rows <= 0 || rows > 65535) return -1;
+    if ((alt || alt_weight || pre) && !(alt && alt_weight && pre)) return -1;
+    mix<false><<<dim3(pre ? 2 : 1, rows), threads, 0, stream>>>(
+        x, nullptr, nullptr, nullptr, alpha, weight, out, eps, alt, alt_weight, pre);
+    return cudaPeekAtLastError();
+}
+
+NOVA_EXPORT int nova_flash_rows_update(cudaStream_t stream, float* x, const float* y, const float* w, const float* gain,
+                                       const float* alpha, const bf16* weight, half* out, float eps, int rows)
+{
+    if (!x || !y || !w || !gain || !alpha || !weight || !out || rows <= 0 || rows > 65535) return -1;
+    mix<true><<<dim3(1, rows), threads, 0, stream>>>(
+        x, y, w, gain, alpha, weight, out, eps, nullptr, nullptr, nullptr);
+    return cudaPeekAtLastError();
+}
+
+NOVA_EXPORT int nova_flash_rows_write(cudaStream_t stream, float* x, const float* y, const float* w,
+                                      const float* gain, int rows)
+{
+    if (!x || !y || !w || !gain || rows <= 0 || rows > 65535) return -1;
+    finish<<<dim3(3 * width / 256, rows), 256, 0, stream>>>(x, y, w, gain);
     return cudaPeekAtLastError();
 }

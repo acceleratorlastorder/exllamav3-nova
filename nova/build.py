@@ -50,7 +50,8 @@ def library_flags(name, torch_dir):
     flags = ["-lineinfo", "--cudart=shared", "-shared"]
     if not WINDOWS:
         flags.append("-Xcompiler=-fPIC,-fvisibility=hidden")
-    if name in {"early", "prefill", "verify_moe"}:
+    # Match the extension's RMSNorm division and reciprocal square root.
+    if name in {"early", "prefill", "verify_moe", "flash_residual"}:
         flags.append("--use_fast_math")
     if name == "verify_moe":
         flags += ["--expt-relaxed-constexpr", f"-I{PACKAGE / 'exllamav3_ext'}", f"-I{torch_dir / 'include'}"]

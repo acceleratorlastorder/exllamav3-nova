@@ -726,7 +726,13 @@ class Attention(Module):
                 getattr(self.qsa_indexer, "index_qk_proj", None),
                 getattr(self.rel_bias, "proj", None),
             ) and
-            not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
+            # DSA uses static weight tensors in the graph. Refreshing the
+            # epoch must also catch adapters attached after graph capture.
+            not has_runtime_lora(
+                getattr(self, "kv_proj", None), self.sink_proj,
+                getattr(self.qsa_indexer, "wq_b", None), getattr(self.qsa_indexer, "wk", None),
+                getattr(self.qsa_indexer, "weights_proj", None),
+            )
         )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
