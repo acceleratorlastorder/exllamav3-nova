@@ -82,13 +82,14 @@ def route(rows, cfg, y):
         logits = torch.empty((rows, 512), device = y.device, dtype = torch.float)
         ids = torch.empty((rows, 10), device = y.device, dtype = torch.long)
         weights = torch.empty((rows, 10), device = y.device, dtype = torch.half)
-    if _gemv and rows == 1 and y.data_ptr() % 4 == 0:
+    if _gemv and rows <= 32 and y.data_ptr() % 4 == 0:
         if cfg.gate_tensor_t is None:
             cfg.gate_tensor_t = gate.T.contiguous()
         if (cfg.gate_tensor_t.shape != (512, 5632) or cfg.gate_tensor_t.dtype != torch.half
-                or cfg.gate_tensor_t.device != y.device or not cfg.gate_tensor_t.is_contiguous()):
+                or cfg.gate_tensor_t.device != y.device or not cfg.gate_tensor_t.is_contiguous()
+                or cfg.gate_tensor_t.data_ptr() % 4):
             return None
-        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+        ext.routing_gemv_f32(y, cfg.gate_tensor_t, logits)
     else:
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = gate.float()

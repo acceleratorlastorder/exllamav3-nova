@@ -10,10 +10,13 @@ Contract, with key = act(s) + bias (act(s) without a bias), G = E / n_group:
 - routing_gemv_f32 scores: fp32 fixed-order FMA dot products, within 2^-20 of the float64 reference scale
 - rejections: n_group not dividing E, topk_group outside [1, n_group], K beyond the eligible experts, half logits
 """
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.modules import block_sparse_mlp_routing as routing, nova_ds3
 
 CONFIGS = [(64, 8, 4, 8), (256, 8, 4, 8), (512, 8, 4, 8), (512, 16, 2, 6), (512, 1, 1, 10), (160, 10, 5, 6), (32, 2, 1, 2), (24, 24, 3, 3)]
 
@@ -49,7 +52,12 @@ def test_routing_ds3_group(device, rows, with_bias, act, bias_on_logits):
         bias = ((torch.rand(E, generator = g) - 0.5) * (2.0 if bias_on_logits else 0.4)).to(device) if with_bias else None
         sel = torch.full((rows, K), -7, dtype = torch.long, device = device)
         w = torch.full((rows, K), 99.0, dtype = torch.half, device = device)
-        if bias_on_logits:
+        if bias_on_logits and not routing._native_logit_bias:
+            if (torch.version.hip is not None or torch.cuda.get_device_capability(device) != (8, 6)
+                    or nova_ds3._kernel() is None):
+                pytest.skip("Needs the new DS3 binding or the SM86 helper")
+            assert nova_ds3.logit_group(scores, bias, sel, w, 2.5, act, n_group, topk_group)
+        elif bias_on_logits:
             ext.routing_ds3_group(scores, bias, sel, w, 2.5, act, n_group, topk_group, True)
         else:
             ext.routing_ds3_group(scores, bias, sel, w, 2.5, act, n_group, topk_group)
@@ -95,3 +103,36 @@ def test_rejections(device):
         ext.routing_ds3_group(scores, None, sel, w, 1.0, 0, 16, 1)
     with pytest.raises(RuntimeError):
         ext.routing_ds3_group(scores.half(), None, sel, w, 1.0, 0, 8, 4)
+
+
+@pytest.mark.nogpu
+def test_logit_bias_legacy_fallback(monkeypatch):
+    # One expert per group. The largest bias promotes the lowest raw logit.
+    bias = torch.tensor([10., 0., 0., 0.])
+    cfg = SimpleNamespace(n_group=4, topk_group=2, num_experts=4, num_experts_per_tok=2,
+                          routed_scaling_factor=1., e_score_correction_bias=bias, e_score_bias_f32=bias)
+    logits = torch.tensor([[-2., 0., 1., 2.]])
+    ids, weights = torch.empty(1, 2, dtype=torch.long), torch.empty(1, 2, dtype=torch.half)
+    monkeypatch.setattr(routing, "_native_logit_bias", False)
+    selected, w = routing._ds3_group(cfg, logits, ids, weights, True)
+    assert selected.sort().values.tolist() == [[0, 3]]
+    expected = logits.gather(1, selected).sigmoid()
+    torch.testing.assert_close(w, (expected / expected.sum()).half())
+    # A new binding takes the ninth argument only for logit-space bias.
+    calls = []
+    monkeypatch.setattr(routing, "_native_logit_bias", True)
+    monkeypatch.setattr(ext, "routing_ds3_group", lambda *args: calls.append(args))
+    for mode in (False, True):
+        routing._ds3_group(cfg, logits, ids, weights, mode)
+    assert len(calls[0]) == 8 and len(calls[1]) == 9 and calls[1][-1] is True
+
+
+def test_companion_rejects_bad_buffers(device, monkeypatch):
+    monkeypatch.setattr(nova_ds3, "_kernel", lambda: pytest.fail("invalid inputs reached CUDA"))
+    scores = torch.zeros((2, 64), device=device)
+    ids = torch.empty((2, 8), device=device, dtype=torch.long)
+    w = torch.empty_like(ids, dtype=torch.half)
+    assert not nova_ds3.logit_group(scores.half(), None, ids, w, 1., 0, 8, 4)
+    assert not nova_ds3.logit_group(scores, scores[0, :12], ids, w, 1., 0, 8, 4)
+    assert not nova_ds3.logit_group(scores, None, ids, w[:1], 1., 0, 8, 4)
+    assert not nova_ds3.logit_group(scores, None, ids, w, 1., 0, 16, 1)

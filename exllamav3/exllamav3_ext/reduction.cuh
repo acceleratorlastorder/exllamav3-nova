@@ -77,7 +77,8 @@ __device__ inline half block_reduce_max_h(half v, int num_threads)
     int max_warp_id = num_threads / 32;
     if (warp_id == 0)
     {
-        v = lane_id < max_warp_id ? shared[lane_id] : NEG_INF_F16;
+        // Half -inf, without pulling the torch-dependent util.cuh into standalone kernels.
+        v = lane_id < max_warp_id ? shared[lane_id] : __ushort_as_half(0xFC00);
         v = warp_reduce_max_h(v);
     }
     __syncthreads();

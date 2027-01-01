@@ -292,15 +292,16 @@ def routing_ds3(bsz, cfg, y, params, bias_on_logits: bool = False):
 
 
 def _ds3_group(cfg, logits, selected_experts, routing_weights, bias_on_logits = False):
-    if bias_on_logits and not _native_logit_bias:
-        # Preserve the projection above so all short batches follow the same
-        # FP32 reduction. Bias changes the selection keys only.
-        return _ds3_selection_torch(cfg, logits, False, True)
     args = (
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
     )
-    if bias_on_logits:
+    if bias_on_logits and not _native_logit_bias:
+        from .nova_ds3 import logit_group
+        # Preserve the projection so short batches use the same FP32 reduction.
+        if not logit_group(*args):
+            return _ds3_selection_torch(cfg, logits, False, True)
+    elif bias_on_logits:
         ext.routing_ds3_group(*args, True)
     else:
         ext.routing_ds3_group(*args)

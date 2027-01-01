@@ -27,7 +27,7 @@ def _cfg(device, gen):
     )
 
 
-@pytest.mark.parametrize("rows, gemv", [(1, True), (1, False), (7, False), (128, False)])
+@pytest.mark.parametrize("rows, gemv", [(1, True), (1, False), (7, False), (8, True), (32, True), (33, True), (128, False)])
 def test_logit_bias_only_affects_selection(sm86, monkeypatch, rows, gemv):
     if flash._route_kernel() is None:
         pytest.skip("Build flash_route first")
@@ -39,6 +39,7 @@ def test_logit_bias_only_affects_selection(sm86, monkeypatch, rows, gemv):
     ids, weights = routing.routing_sigmoid_logit(rows, cfg, x, {})
     monkeypatch.setattr(flash, "_gemv", gemv)
     actual, w = flash.route(rows, cfg, x)
+    assert (cfg.gate_tensor_t is not None) == (gemv and rows <= 32)
     assert torch.equal(actual, ids) and (actual[:, 0] == 400).all()
     torch.testing.assert_close(w, weights, rtol = 0.002, atol = 0.0002)
 
