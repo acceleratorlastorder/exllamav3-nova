@@ -201,17 +201,20 @@ def test_landed_transfers_upload_in_one_copy_per_device(device):
         assert m._split_free_cpu == [1] and m._split_free_gpu == [1]
 
 
-def test_unload_drains_promotion_transfers_first():
+@pytest.mark.parametrize("flash", [False, True])
+def test_unload_drains_promotion_transfers_first(flash):
     """The generator waits on the compute stream only, so a pass's transfers can still run at unload: they write the
     GPU slots and the worker's arena pages the unload releases"""
     calls = []
     host = SimpleNamespace(promo_drain = lambda: calls.append("drain"), unregister = lambda: calls.append("unregister"))
     m = SimpleNamespace(
         cpu_split_first = 4, cpu_host = host, cpu_offload = False, _split_map = None,
+        _flash_cache = SimpleNamespace(discard_refresh = lambda: calls.append("discard")) if flash else None,
         _split_saved = (None,) * 7, config = SimpleNamespace(infer_params = InferParams()),
     )
     BlockSparseMLP_CPU.cpu_unload(m)
-    assert calls == ["drain", "unregister"]
+    assert calls == (["discard"] if flash else []) + ["drain", "unregister"]
+    assert m._flash_cache is None
 
 
 def test_promo_drain_waits_on_every_device_stream():

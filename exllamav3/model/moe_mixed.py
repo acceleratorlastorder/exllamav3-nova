@@ -4,8 +4,12 @@ from __future__ import annotations
 from collections import defaultdict
 
 
-def flash_stream_threshold(rows, default):
+def flash_stream_threshold(rows, default, *, short = False):
     """Keep more low-count experts on the 5950X as a prefill chunk grows."""
+    # Short chunks have few hits per expert. Start the DMA ring sooner to
+    # avoid leaving most of the work on the CPU. Respect lower user cutoffs.
+    if short and 16 <= rows < 240:
+        return min(default, 3 + rows // 80)
     if rows < 1536:
         return default
     if rows < 3072:

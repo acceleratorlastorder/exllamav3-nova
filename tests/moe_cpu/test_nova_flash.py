@@ -96,8 +96,24 @@ def test_flash_preset():
         configure_3090(turbo = True)
         assert os.environ["EXL3_MOE_STREAM_T"] == "6"
         assert os.environ["EXL3_NOVA_FLASH_HOT"] == "28"
-        for key in ("STREAM", "RESIDENT", "TUNE", "ROUTE", "GEMV", "ROWS", "DECODE"):
+        for key in ("STREAM", "RESIDENT", "TUNE", "ROUTE", "GEMV", "ROWS", "DECODE", "SHORT"):
             assert os.environ["EXL3_NOVA_FLASH_" + key] == "1"
+        assert "EXL3_NOVA_FLASH_UNPACK" not in os.environ
+
+    with patch.dict(os.environ, {"EXL3_NOVA_FLASH_SHORT": "0", "EXL3_NOVA_FLASH_UNPACK": "1"}, clear = True):
+        configure_3090(turbo = True)
+        assert os.environ["EXL3_NOVA_FLASH_SHORT"] == "0"
+        assert os.environ["EXL3_NOVA_FLASH_UNPACK"] == "1"
+
+
+@pytest.mark.parametrize("rows, cutoff", [(1, 6), (15, 6), (16, 3), (79, 3), (80, 4), (159, 4),
+                                         (160, 5), (239, 5), (240, 6), (512, 6), (8192, 16)])
+def test_short_flash_chunks(rows, cutoff):
+    from exllamav3.model.moe_mixed import flash_stream_threshold
+    assert flash_stream_threshold(rows, 6, short = True) == cutoff
+    if rows < 240:
+        assert flash_stream_threshold(rows, 6) == 6
+        assert flash_stream_threshold(rows, 2, short = True) == 2
 
 
 @pytest.mark.parametrize("rows, cutoff", [(1, 6), (511, 6), (1535, 6), (1536, 10), (2047, 10),

@@ -102,6 +102,22 @@ def test_fractional_host_copy_roundtrip(device, backend, native_offset):
                 f"K {K}: copy overwrote an adjacent projection"
 
 
+@pytest.mark.parametrize("K", [1, 1.5, 2, 2.5])
+def test_flash_promote_single_projection(device, K):
+    """The Flash promotion stream restores exactly one matrix, including at a nonzero offset."""
+    from exllamav3.model.moe_cpu_host import _copy_unpacked
+    original = rand_trellis(512, 384, K, torch.Generator().manual_seed(721))
+    packed = repack_trellis(original, 2, True)
+    with torch.cuda.stream(torch.cuda.Stream(device = device)):
+        src = torch.full((packed.numel() + 16,), -1, dtype = torch.int16, device = device)
+        dst = torch.full_like(src, -2)
+        src[8:-8].copy_(packed.flatten())
+        _copy_unpacked(dst[8:-8].view_as(original), src[8:-8].view_as(packed), 2, True, flash_unpack = True)
+        assert torch.equal(dst[8:-8].view_as(original).cpu(), original)
+        assert torch.equal(src[8:-8].view_as(packed).cpu(), packed)
+        assert (dst[:8] == -2).all() and (dst[-8:] == -2).all()
+
+
 def _device_still_works(device):
     # A launch error left pending by the call would surface in the next unrelated launch
     y = torch.ones(4, device = device) * 2

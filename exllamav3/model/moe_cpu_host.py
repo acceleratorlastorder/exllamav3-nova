@@ -520,12 +520,17 @@ def _copy_repacked(dst, tensor, group, planar):
             tensor.view(tk, tn // group, group, ps).permute(1, 0, 2, 3))
 
 
-def _copy_unpacked(dst, packed, group, planar):
+def _copy_unpacked(dst, packed, group, planar, *, flash_unpack = False):
     """The inverse of _copy_repacked: a packed-layout [k/16, n/16, 16K] view back to native
     tile order (and integer dword / fractional halfword order) directly in `dst`.
     Fractional native halfword h comes from packed[8*((h ^ 1)%Q) + (h ^ 1)//Q]."""
     tk, tn, ps = dst.shape
-    if not group:
+    # One projection of a promoted Flash expert uses the same tile layout
+    # as a single-entry prefill batch. Restore on the current DMA stream.
+    if (flash_unpack and group == 2 and planar and tn % 8 == 0 and ps in (16, 24, 32, 40)
+            and dst.is_cuda and dst.is_contiguous() and packed.is_contiguous()):
+        ext.moe_unswizzle_trellis(packed, dst, 1, dst.nbytes, 0, tk, tn, ps / 16, group, planar)
+    elif not group:
         dst.copy_(packed)
     elif planar and ps % 16 == 8:
         assert group == 2, "fractional planar layout requires group 2"
@@ -1167,6 +1172,9 @@ class MoeCpuHost:
             and type(config).__name__ == "MistralLarge5Config"
         )
         self.stream_min_rows = TUNING.stream_min_rows
+        self.flash_short = self.flash_tune and os.environ.get("EXL3_NOVA_FLASH_SHORT") == "1"
+        if self.flash_short and "EXL3_MOE_STREAM_MIN_ROWS" not in os.environ:
+            self.stream_min_rows = 16
         self.batch_experts = TUNING.batch_experts
         self.wseq = 0
         self.next_wslot = 0
@@ -2045,6 +2053,11 @@ class MoeCpuHost:
             P = self._promo[key] = dict(
                 stream = torch.cuda.Stream(device = device),
                 raw = torch.empty(eb // 2, dtype = torch.int16, device = device),
+                flash_unpack = (
+                    self.flash_tune and os.environ.get("EXL3_NOVA_FLASH_UNPACK") == "1"
+                    and torch.version.hip is None and torch.cuda.get_device_capability(device) == (8, 6)
+                    and hasattr(ext, "moe_unswizzle_trellis")
+                ),
             )
         return P
 
@@ -2100,7 +2113,7 @@ class MoeCpuHost:
                 piece = raw[o // 2 : (o + nb) // 2]
                 group, planar = layout[("g", "u", "d").index(name)]
                 if group:
-                    _copy_unpacked(dst, piece.view(dst.shape), group, planar)
+                    _copy_unpacked(dst, piece.view(dst.shape), group, planar, flash_unpack = P["flash_unpack"])
                 else:
                     dst.view(-1).copy_(piece)
                 for an, attr in (("suh", "suh"), ("svh", "svh"), ("bias", "bias")):
@@ -2324,7 +2337,7 @@ class MoeCpuHost:
                 threshold = stream_threshold(rows, threshold)
             elif st.get("flash_tune") and "variants" in spec and not torch.are_deterministic_algorithms_enabled():
                 from .moe_mixed import flash_stream_threshold
-                threshold = flash_stream_threshold(rows, threshold)
+                threshold = flash_stream_threshold(rows, threshold, short = self.flash_short)
             streamed = [e for e in range(E) if counts_h[e] >= threshold]
             total_cpu = sum(counts_h)
             n_str = sum(counts_h[e] for e in streamed)

@@ -33,6 +33,7 @@ def configure_3090(adaptive = False, turbo = False):
             EXL3_MOE_RECON_FOLDED = "1",
         )
     if turbo:
+        os.environ.setdefault("EXL3_NOVA_FLASH_SHORT", "1")
         os.environ.setdefault("EXL3_NOVA_FLASH_WIDE", "1")
         os.environ.setdefault("EXL3_NOVA_FLASH_DSA", "1")
         os.environ.setdefault("EXL3_NOVA_FLASH_ASYNC", "1")

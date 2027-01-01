@@ -22,10 +22,23 @@ return to the previous preset, start a fresh process with `--adaptive-3090`.
 
 * Each streamed prefill chunk uses a transfer cutoff based on the number
   of rows reaching that layer. Existing GPU residents stay on the GPU.
-  Below 1,536 rows, the worker transfers other experts with six or more
-  assignments. The cutoffs rise to 10, 12 and 16 at 1,536, 3,072 and 6,144
-  rows respectively. The CPU handles the remaining experts. The thresholds
-  were tuned with a Ryzen 5950X and a PCIe 4.0 x16 link.
+  The worker streams other experts when their assignment count reaches
+  the cutoff. The CPU handles the remaining experts. The thresholds
+  were tuned with a Ryzen 5950X and a PCIe 4.0 x16 link. A chat's last
+  prompt token normally runs in the first generation step, so a fresh
+  128-token request gives 127 prefill rows.
+
+  | Prefill rows | Minimum assignments per streamed expert |
+  |---:|---:|
+  | 1–15 | No streaming |
+  | 16–79 | 3 |
+  | 80–159 | 4 |
+  | 160–239 | 5 |
+  | 240–1,535 | 6 |
+  | 1,536–3,071 | 10 |
+  | 3,072–6,143 | 12 |
+  | 6,144 and above | 16 |
+
 * The router uses the fixed-order FP32-output GEMV for up to 32 rows
   and FP32 matrix multiplication for longer prompts. One warp ranks 512 biased logits and normalizes the
   ten unbiased sigmoid scores. Exact ties favor the lower router index.
@@ -43,10 +56,14 @@ return to the previous preset, start a fresh process with `--adaptive-3090`.
 
 ### Turbo on the upstream integration branch
 
-The Turbo preset enables three additional changes. Each can be disabled
+The Turbo preset enables the following changes. Each can be disabled
 independently by setting the corresponding environment variable to `0`
 before launching Python. Other presets keep their previous defaults.
 
+* `EXL3_NOVA_FLASH_SHORT` enables the lower thresholds below 240 rows.
+  Set it to `0` to restore the previous minimum of 32 rows and the
+  six-assignment cutoff. An explicit `EXL3_MOE_STREAM_MIN_ROWS` takes
+  precedence over the preset's minimum.
 * `EXL3_NOVA_FLASH_WIDE` fuses the three-stream residual sum and RMSNorm
   for prompts, the 12 attention-only blocks and the four dense blocks.
   Attention and the MLP still run through their normal interfaces.
@@ -68,11 +85,19 @@ before launching Python. Other presets keep their previous defaults.
   the next set of router IDs. The refresh interval and two-expert transfer
   budget are unchanged.
 
+For an optional experiment on SM86, set `EXL3_NOVA_FLASH_UNPACK=1`.
+This restores each promoted expert projection with the prefill CUDA
+kernel on the existing transfer stream. It covers AVX2 planar layouts
+at 1, 1.5, 2 and 2.5 bits. Other layouts keep their original copy path.
+No new binary is required. This reduced CPU time spent submitting
+transfers but did not improve generation speed in the tests below.
+
 For comparison with the previous Turbo paths, start a new session with
 these settings. The rebuilt helper uses the same RMSNorm math flags as
 the main extension.
 
 ```powershell
+$env:EXL3_NOVA_FLASH_SHORT = "0"
 $env:EXL3_NOVA_FLASH_WIDE = "0"
 $env:EXL3_NOVA_FLASH_DSA = "0"
 $env:EXL3_NOVA_FLASH_ASYNC = "0"
@@ -364,3 +389,49 @@ test with 256 reused tokens. Neither showed faster generation on code.
 After 1,121 decode promotions, the repeat verified all 1,008 GPU slots
 against the CPU arena. The router maps agreed, and both packed projections
 and their input and output scales matched exactly.
+
+### Short prompts with a 65,536-token cache
+
+On the same RTX 3090 and Ryzen 5950X, the measurements below compare
+the old and new streaming cutoffs in one warmed process. Each cell is
+the median prefill time of three uncached requests. Runs alternated
+the settings, used distinct prompt starts and generated four tokens.
+Inputs below 64 tokens used a short text prompt. Longer inputs used
+the inventory generator. These are engine times, excluding HTTP and
+the first generation step.
+
+| Input tokens | Prior prefill (s) | New prefill (s) |
+|---:|---:|---:|
+| 24 | 0.463 | 0.460 |
+| 32 | 0.569 | 0.521 |
+| 48 | 0.697 | 0.572 |
+| 80 | 1.071 | 0.862 |
+| 128 | 1.201 | 1.009 |
+| 192 | 1.245 | 1.108 |
+| 240 | 1.278 | 1.179 |
+
+For 144 expert promotions, the optional CUDA kernel cut median CPU
+time spent queuing copies and unpacking operations from 43.45 to
+23.93 ms. Including the wait for the transfer stream, the median
+fell from 48.54 to 45.70 ms. The
+inventory and code generation runs did not establish a generation
+speedup. The original replacement interval and transfer budget remain
+in place. A check after the code retrieval tests verified all 1,008
+slots against the worker's packed weights, scales and placement maps.
+
+The TabbyAPI comparison used two uncached counting requests at each
+of 32, 128, 512, 2,048 and 8,192 input tokens. Across the ten requests
+the server generated 768 tokens per configuration. All ten visible
+completion hashes matched between runs. Dividing the token count by
+total generation time gave 23.81 tokens/s on the previous Turbo preset,
+23.67 with the short-prompt thresholds and 23.37 with both changes.
+The new preset keeps the original generation path. At 8,192 tokens,
+prefill stayed close to baseline (1,451 vs. 1,458 tokens/s).
+
+A separate retrieval check with the new preset and an empty prompt
+cache found all three codes near the start, middle and end of a
+65,024-token inventory. TabbyAPI reported 47.21 seconds of prefill
+(1,377 tokens/s) and 21.94 tokens/s for 63 generated tokens. The
+follow-up reused all 65,024 tokens, processed 26 more and returned
+the requested middle code. The client received its first streamed
+token in 0.65 seconds.
