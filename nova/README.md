@@ -8,7 +8,11 @@ Python retains the upstream version so that the matching 1.7.6 native extension 
 
 ## Build and test
 
-Use a Linux environment with PyTorch and the matching ExLlamaV3 1.7.6 extension. The Python package in this checkout can use the extension from a matching upstream wheel. The native experiments below require a [private build](#optional-avx2-expert-kernel-on-linux) from this revision. No installation over an existing server is required. The tested setup uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
+The eight companion kernels build on Linux and native Windows. Both use the CUDA toolkit, PyTorch headers and the same SM86 sources. For inference, use this checkout with a matching ExLlamaV3 1.7.6 extension. A matching upstream wheel works for the companion kernels. Experiments inside the main extension require a [private build](#optional-avx2-expert-kernel-on-linux). The Nova AVX2, worker scheduling and handoff experiments remain Linux-specific.
+
+### Linux
+
+The original test environment uses CUDA 12.8, GCC 13, PyTorch 2.9 and Python 3.13. From the repository root, with that environment activated, run the following commands.
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-12.8 CXX=g++-13
@@ -19,9 +23,24 @@ bash nova/check.sh
 
 The build writes shared libraries into the ignored directory `exllamav3/_nova`. Build on the target machine and keep the checkout first on the Python import path. The expert kernel uses headers from this checkout and the active PyTorch installation. Set `PYTHON` to the interpreter path if it differs from `python3`. The checks cover the prompt-copy gate, streamed accumulation, residual normalization, selection order, sparse attention unions, GDP convolution, recurrent state and captured expert projections. They require an idle SM86 GPU. Compiled binaries, weights and cache files are not distributed here.
 
+### Native Windows
+
+Use 64-bit Python and Visual Studio with the MSVC x64 C++ tools. Run these commands in PowerShell from the repository root with your CUDA-enabled PyTorch environment active.
+
+~~~powershell
+python nova/build.py --check
+$env:PYTHONPATH = "$PWD;$env:PYTHONPATH"
+& .\nova\sm86.ps1
+python nova/checks/check_streamed.py
+~~~
+
+The builder finds MSVC through Visual Studio Installer or an x64 developer shell. Set `NVCC` or `CXX` to override compiler discovery. The optional `--check` runs three standalone CUDA tests before replacing libraries. Close processes using the DLLs before rebuilding.
+
+Windows loads `.dll` files and Linux loads `.so` files from the same directory. Both builds can coexist. An unavailable helper triggers a warning and its ordinary fallback. A CUDA launch error still propagates. Restart the Python process after rebuilding.
+
 ## Runtime
 
-In a dedicated shell, run `source nova/sm86.env` before starting the Python inference process. The reference setup uses the 2.12 bpw EXL3 checkpoint, one sequence, 262144 context tokens, 270336 cache tokens, Q4/Q4 KV, FP32 recurrent state, 208 CPU experts per routed layer, 11 CPU worker threads and chunks of 32768 tokens. This is an example for one hardware configuration. Adjust the RAM and VRAM split to suit the host.
+In a dedicated shell, run `source nova/sm86.env` in Bash or `& .\nova\sm86.ps1` in PowerShell before starting the Python inference process. The reference setup uses the 2.12 bpw EXL3 checkpoint, one sequence, 262144 context tokens, 270336 cache tokens, Q4/Q4 KV, FP32 recurrent state, 208 CPU experts per routed layer, 11 CPU worker threads and chunks of 32768 tokens. This is an example for one hardware configuration. Adjust the RAM and VRAM split to suit the host.
 
 For a TabbyAPI frontend with hybrid MTP support, use the following draft settings in the local model configuration.
 

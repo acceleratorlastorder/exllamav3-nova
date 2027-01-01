@@ -1,17 +1,16 @@
 """Streamed latent experts, SM86 only. Retain the existing atomic accumulation policy."""
 import os
 import ctypes as c
-from pathlib import Path
 import torch
-_p=c.c_void_p
-_op=c.PyDLL(str(Path(__file__).resolve().parents[1] / "_nova/scatter.so")).accumulate
-_op.restype=c.c_int
-_op.argtypes=[_p]*6+[c.c_int,c.c_int,_p]
-_enabled=os.getenv('EXL3_NOVA_ROWS','1')=='1'
+from .nova_native import bind
+
+_op = None
+if os.getenv("EXL3_NOVA_ROWS", "1") == "1":
+    _op = bind("scatter", "accumulate", [c.c_void_p] * 6 + [c.c_int, c.c_int, c.c_void_p])
 _seen=False
 
 def scatter_ok(x,out,tok,w,meta,b,n):
-    return (_enabled and not torch.are_deterministic_algorithms_enabled()
+    return (_op is not None and not torch.are_deterministic_algorithms_enabled()
         and x.ndim==2 and x.shape[1]==768 and x.is_cuda and x.dtype==torch.half and x.device.index==torch.cuda.current_device()
         and out.dtype==torch.float and out.ndim==2 and out.shape==(x.shape[0]+1,768)
         and x.shape[0]<=1048576 and 1<=b<=256 and 1<=n<=32768

@@ -993,17 +993,13 @@ class QSAIndexer(Module):
             )
 
 
-_nemo_radix_enabled = os.environ.get("EXL3_NEMO_RADIX", "0") == "1"
-if _nemo_radix_enabled:
+_radix = None
+if os.environ.get("EXL3_NEMO_RADIX", "0") == "1":
     # Exact SM86 prefill specialization. Decode, other strides and small/other
     # tile sizes retain the native extension's path.
-    import ctypes
-    from pathlib import Path
-    _radix = ctypes.CDLL(str(Path(__file__).resolve().parents[1] / "_nova/radix.so")).run_radix
-    _ip = ctypes.c_int
-    _vp = ctypes.c_void_p
-    _radix.argtypes = [_vp,_ip,_ip,_vp,_vp,_vp,_ip,_ip,_vp]
-    _radix.restype = _ip
+    from ctypes import c_int as _ip, c_void_p as _vp
+    from .nova_native import bind
+    _radix = bind("radix", "run_radix", [_vp, _ip, _ip, _vp, _vp, _vp, _ip, _ip, _vp], release_gil=True)
 
     _radix_seen = False
     def _radix2048(scores, ids, vals=None, counts=None, slot=-1, offset=0):
@@ -1231,7 +1227,7 @@ class DSAIndexer(Module):
         k_sel = self.token_budget
         nemo_radix = (k_sel == 2048 and seq >= 512 and self.SEL_TILE == 32768
                       and self.SCORE_DTYPE == torch.float and k_pad == 2048
-                      and _nemo_radix_enabled)
+                      and _radix is not None)
         epp = PAGE_SIZE if bt_b is not None else 0
         t_tile = self.SEL_TILE
         if bt_b is not None:

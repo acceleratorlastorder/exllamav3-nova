@@ -2,6 +2,7 @@
 // Mirror multiply followed by FP32 index_add_, without materializing source
 // row indices, gathered weights or the weighted intermediate matrix.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cuda_fp16.h>
 #include <cstdint>
 
@@ -22,7 +23,7 @@ void weighted_rows(const int64_t *__restrict__ token, const half *__restrict__ w
     atomicAdd(out+dest+3,__fmul_rn(v.w,scale));
 }
 }
-extern "C" __attribute__((visibility("default"))) int accumulate(
+NOVA_EXPORT int accumulate(
     const int64_t *token, const half *weights,const int64_t *offsets,const int64_t *counts,
     const float4 *down, float *out, int B, int span, cudaStream_t stream) {
     if(!token||!weights||!offsets||!counts||!down||!out||B<1||B>256||span<1||span>32768||

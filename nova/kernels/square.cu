@@ -1,6 +1,7 @@
 // The clamped ReLU squared in NemoChonk. FP32 intermediates with final FP16 rounding.
 // Use the same tanhf as torch.tanh on CUDA. Do not compile with --use_fast_math.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cuda_fp16.h>
 #include <stdint.h>
 namespace {
@@ -25,7 +26,7 @@ __global__ void wide(const uint4 * __restrict__ x, uint4 * __restrict__ out) {
     out[i] = res;
 }
 }
-extern "C" __attribute__((visibility("default"))) int sq16(
+NOVA_EXPORT int sq16(
     const half *x, half *out, int n, cudaStream_t stream) {
     if (n < 128 || (n%128) != 0 || !x || !out || x==out) return cudaErrorInvalidValue;
     if (n >= 65536 && (n%2048)==0 && !((uintptr_t(x)|uintptr_t(out))&15)) {

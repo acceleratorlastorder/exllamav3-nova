@@ -1,6 +1,7 @@
 // SM86 NemoChonk prefill. Emit the exact ascending union for two or four DSA queries.
 // Four bits per logical position replace sorting the packed int32 keys for each query group.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cstdint>
 namespace {
 constexpr int N = 512, K = 2048, span = 32768;
@@ -70,7 +71,7 @@ __global__ __launch_bounds__(N) void join_queries(
     if(t==0)len[g]=written;
 }
 }
-extern "C" __attribute__((visibility("default"))) int build_union_grouped(
+NOVA_EXPORT int build_union_grouped(
     const int *src, int rows, int pos, int stride, int group,
     int *block, unsigned char *mask, int *len, cudaStream_t stream) {
     if (rows<=0 || rows>65536 || pos<0 || pos>1048576-rows ||

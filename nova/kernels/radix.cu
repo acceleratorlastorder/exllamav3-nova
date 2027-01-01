@@ -2,6 +2,7 @@
 // One CTA owns a row. Retain up to 32 keys per lane. A coarse histogram
 // narrows the threshold. Refine the actual ordered bits, including clamped tails.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <stdint.h>
 namespace {
 constexpr unsigned FULL = 0xffffffffu;
@@ -144,7 +145,7 @@ __global__ __launch_bounds__(1024,1) void select2048(
     }
 }
 }
-extern "C" __attribute__((visibility("default"))) int run_radix(
+NOVA_EXPORT int run_radix(
         const uint4 *scores, int T, int rows, int *ids, unsigned *vals, int *counts,
         int slot, int offset, cudaStream_t stream) {
     if (T < K || T > 32768 || rows < 1 || rows > 1024) return cudaErrorInvalidValue;

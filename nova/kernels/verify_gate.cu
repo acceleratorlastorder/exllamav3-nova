@@ -2,6 +2,7 @@
 // directly. Match the 32 consecutive K partitions of the tested FP32 GEMM.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cstdint>
 
 namespace {
@@ -65,7 +66,7 @@ int launch(cudaStream_t stream, const half* x, const half* gate, float* partial,
 }
 } // namespace
 
-extern "C" __attribute__((visibility("default")))
+NOVA_EXPORT
 int nova_verify_gate(cudaStream_t stream, int rows, const half* x, const half* gate, float* partial, float* logits)
 {
     if (!x || !gate || !partial || !logits || reinterpret_cast<uintptr_t>(x) % 16) return -1;

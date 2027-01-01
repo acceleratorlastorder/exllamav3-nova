@@ -913,13 +913,12 @@ def qsa_union_bm(
 
 
 # Joint uses the CUDA union only for identity-mapped, dequantized DSA windows.
-_join_enabled = os.environ.get("EXL3_NEMO_UNION") == "1"
-if _join_enabled:
+_join = None
+if os.environ.get("EXL3_NEMO_UNION") == "1":
     import ctypes as _c
-    from pathlib import Path as _Path
-    _join = _c.CDLL(str(_Path(__file__).resolve().parents[2] / "_nova/union.so")).build_union_grouped
-    _join.argtypes = [_c.c_void_p] + [_c.c_int] * 4 + [_c.c_void_p] * 4
-    _join.restype = _c.c_int
+    from ..nova_native import bind
+    _join = bind("union", "build_union_grouped", [_c.c_void_p] + [_c.c_int] * 4 + [_c.c_void_p] * 4,
+                 release_gil=True)
 
 _join_seen = set()
 
@@ -1055,7 +1054,7 @@ def qsa_sparse_attend_union(
             max_u = triton.cdiv(max(1, min(nb, L)), 4) * 4
 
             # The 1.7.6 autotuner tries BM=32 and BM=64. Use its group size for each candidate.
-            fast_join = (_join_enabled and identity_window and not stage_unique
+            fast_join = (_join is not None and identity_window and not stage_unique
                          and paged and qc is None and cr == 1 and H == 16 and hd == 256
                          and kvh == 1 and G in (2, 4) and k_sel == 2048 and kp_pool == 2048
                          and pool_idx.dtype == torch.int32 and pool_idx.is_contiguous()

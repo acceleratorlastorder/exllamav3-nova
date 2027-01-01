@@ -1,6 +1,7 @@
 // NemoChonk 2-bit mul1 experts on SM86. The input has one sequence, 3..5
 // verification rows, 10 picks per row, a 768-wide latent and 4096 activations.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cuda_fp16.h>
 #define EXL3_MOE_COOP_DEFINE_ROT
 #include "quant/exl3_moe_coop_kernel.cuh"
@@ -202,7 +203,7 @@ __global__ void reduce(const MoeCoopParams p) {
 }
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) int
+NOVA_EXPORT int
 nova_experts(cudaStream_t stream, int n, int count, float limit, const half* input, const int64_t* ids,
              const half* weights, const int64_t* ut, const int64_t* us, const int64_t* uv,
              const int64_t* dt, const int64_t* ds, const int64_t* dv, half* had, half* act, float* down,

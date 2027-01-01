@@ -2,6 +2,7 @@
 // Preserve the original separately rounded stream updates. Norm uses the
 // same 4-element partial sums and XOR order as ExLlamaV3's norm.cu.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 namespace {
@@ -61,8 +62,7 @@ __global__ void write_back(float *x,const float *y,const float *w,const float *g
     x[tid]=update(x[tid],y[tid/(3*W)*W+tid%W],g[j],w[j]);
 }
 }
-#define EX extern "C" __attribute__((visibility("default")))
-EX int combine(cudaStream_t stream,int n,float*x,const float*y,const float*w,const float*g,
+NOVA_EXPORT int combine(cudaStream_t stream,int n,float*x,const float*y,const float*w,const float*g,
     const float*alpha,const __nv_bfloat16 *weight,half*out,float eps,const float*reader,
     const __nv_bfloat16*router,half*pre){
     if(n<1||n>8||!x||!out||!weight||!alpha||(y&&(!w||!g))||(pre&&(!reader||!router)))return -1;
@@ -70,13 +70,13 @@ EX int combine(cudaStream_t stream,int n,float*x,const float*y,const float*w,con
     if(pre && !y){ RUN(false,true); } else if(pre){ RUN(true,true); } else if(y){ RUN(true,false); } else { RUN(false,false); }
     return int(cudaPeekAtLastError());
 }
-EX int write_out(cudaStream_t stream,int n,float*x,const float*y,const float*w,const float*g){
+NOVA_EXPORT int write_out(cudaStream_t stream,int n,float*x,const float*y,const float*w,const float*g){
     if(n<1||n>8||!x||!y||!w||!g)return -1;
     write_back<<<n*3*(W/256),256,0,stream>>>(x,y,w,g);
     return int(cudaPeekAtLastError());
 }
 
-EX int read_attention(cudaStream_t stream,int n,float*x,const float*alpha,
+NOVA_EXPORT int read_attention(cudaStream_t stream,int n,float*x,const float*alpha,
                       const __nv_bfloat16*weight,half*out,float eps){
     if(n<2||n>5||!x||!alpha||!weight||!out)return -1;
     collapse<false,false,true><<<n,T,0,stream>>>(x,nullptr,nullptr,nullptr,alpha,

@@ -1,20 +1,19 @@
 """Fuse the three-stream SM86 update with the following RMSNorm(s)."""
 import ctypes as c
 import os
-from pathlib import Path
 import torch
 from .nemo_decode import _norm_ok
+from .nova_native import bind
 from .wide_nemo import supported
 
-_active = os.getenv("EXL3_NOVA_RESIDUAL_NORM", "1") == "1"
-_fn = c.PyDLL(str(Path(__file__).resolve().parents[1] / "_nova/prefill.so")).prefill
 P = c.c_void_p
-_fn.argtypes = [P,c.c_int,P,P,P,P,P,P,P,c.c_float,P,P,P]
-_fn.restype = c.c_int
+_fn = None
+if os.getenv("EXL3_NOVA_RESIDUAL_NORM", "1") == "1":
+    _fn = bind("prefill", "prefill", [P, c.c_int, P, P, P, P, P, P, P, c.c_float, P, P, P])
 _logged = set()
 
 def update_norm(x,y,write,gain,alpha,norm,params,alt=None,alt_norm=None):
-    if (not _active or not supported(x,alpha) or not supported(x,write)
+    if (_fn is None or not supported(x,alpha) or not supported(x,write)
         or not supported(x,gain) or (alt is not None and not supported(x,alt))
         or y.dtype!=torch.float32 or x.dtype!=torch.float32 or
         not y.is_contiguous() or y.device!=x.device or y.shape!=(1,x.shape[1],3072)

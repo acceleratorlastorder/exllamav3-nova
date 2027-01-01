@@ -2,6 +2,7 @@
 // Keep the old state in registers for the shortcut. Update the three lanes
 // before forming the second projection. Accumulate in the same order as RMSNorm.
 #include <cuda_runtime.h>
+#include "export.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -63,7 +64,7 @@ __global__ __launch_bounds__(T,2) void update_and_norm(Quad *__restrict__ x,
     if constexpr(Alt)pre[elem]=norm(h,router,eps,s[1]);
 }
 }
-extern "C" __attribute__((visibility("default"))) int prefill(cudaStream_t stream,int n,
+NOVA_EXPORT int prefill(cudaStream_t stream,int n,
  Quad *x,const Quad *y,const float *w,const float *g,const float *alpha,const Weights *weight,
  Result *out,float eps,const float *reader,const Weights *router,Result *pre) {
     if(n<1||n>32768||!x||!y||!w||!g||!alpha||!weight||!out||(pre&&(!reader||!router)))return -1;

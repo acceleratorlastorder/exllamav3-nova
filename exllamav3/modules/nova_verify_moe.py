@@ -2,9 +2,10 @@
 import ctypes as c
 import math
 import os
-from pathlib import Path
 
 import torch
+
+from .nova_native import bind
 
 
 def _load():
@@ -13,13 +14,7 @@ def _load():
         return None
     if any(k in os.environ for k in ("EXL3_MOE_COOP_WIDE", "EXL3_MOE_COOP_KSPLIT", "EXL3_MOE_COOP_DBG")):
         return None
-    path = Path(__file__).resolve().parents[1] / "_nova/verify_moe.so"
-    if not path.is_file():
-        return None
-    fn = c.PyDLL(str(path)).nova_experts
-    fn.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_float] + [c.c_void_p] * 14
-    fn.restype = c.c_int
-    return fn
+    return bind("verify_moe", "nova_experts", [c.c_void_p, c.c_int, c.c_int, c.c_float] + [c.c_void_p] * 14)
 
 
 _kernel = _load()

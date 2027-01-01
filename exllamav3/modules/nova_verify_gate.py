@@ -1,24 +1,18 @@
 """Optional 32-part FP32 gate projection for short verification graphs on SM86."""
 import ctypes
 import os
-from pathlib import Path
 
 import torch
 
 from .block_sparse_mlp_routing import _nova_router
+from .nova_native import bind
 
 
 def _load():
     if os.environ.get("EXL3_NOVA_GATE") != "1" or torch.version.hip is not None:
         return None
-    path = Path(__file__).resolve().parents[1] / "_nova/verify_gate.so"
-    if not path.is_file():
-        return None
     ptr = ctypes.c_void_p
-    fn = ctypes.PyDLL(str(path)).nova_verify_gate
-    fn.argtypes = [ptr, ctypes.c_int, ptr, ptr, ptr, ptr]
-    fn.restype = ctypes.c_int
-    return fn
+    return bind("verify_gate", "nova_verify_gate", [ptr, ctypes.c_int, ptr, ptr, ptr, ptr])
 
 
 _kernel = _load()

@@ -1,11 +1,14 @@
 """Half-precision input and output with the same FP32 intermediates as clamped_relu2."""
-from pathlib import Path
 import ctypes as c
 import torch
-_fn = c.PyDLL(str(Path(__file__).resolve().parents[1] / "_nova/square.so")).sq16
-_fn.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
-_fn.restype = c.c_int
+from .nova_native import bind
+
+_fn = bind("square", "sq16", [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p])
+
+
 def fused(x, original):
+    if _fn is None:
+        return original(x)
     n=x.numel()
     if (x.dtype!=torch.float16 or not x.is_cuda or not x.is_contiguous()
         or n<128 or n%128 or n>=2**31 or x.device.index!=torch.cuda.current_device()

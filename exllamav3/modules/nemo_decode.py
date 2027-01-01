@@ -1,17 +1,12 @@
 """Short decode path for a single SM86 NemoChonk trunk. Long inputs keep Joint."""
 import os
 import ctypes as c
-from pathlib import Path
 import torch
+from .nova_native import bind
 
-lib = c.PyDLL(str(Path(__file__).resolve().parents[1] / "_nova/early.so"))
 p = c.c_void_p
-combine = lib.combine
-combine.argtypes = [p,c.c_int,p,p,p,p,p,p,p,c.c_float,p,p,p]
-combine.restype = c.c_int
-write = lib.write_out
-write.argtypes = [p,c.c_int,p,p,p,p]
-write.restype = c.c_int
+combine = bind("early", "combine", [p, c.c_int, p, p, p, p, p, p, p, c.c_float, p, p, p])
+write = bind("early", "write_out", [p, c.c_int, p, p, p, p])
 _seen = False
 _early_seen = False
 _early = os.environ.get("EXL3_NEMO_OVERLAP","1") == "1"
@@ -22,10 +17,7 @@ _read_attention = None
 _attention_seen = False
 if _verify:
     from .nova_verify import verify_plan
-    _read_attention = getattr(lib, "read_attention", None)
-    if _read_attention is not None:
-        _read_attention.argtypes = [p,c.c_int,p,p,p,p,c.c_float]
-        _read_attention.restype = c.c_int
+    _read_attention = bind("early", "read_attention", [p, c.c_int, p, p, p, p, c.c_float], optional=True)
 
 def _norm_ok(norm, eps, device):
     return (norm is not None and norm.weight is not None and norm.weight.dtype == torch.bfloat16
@@ -99,6 +91,8 @@ def _attention_only(b, x, params):
 
 def short_block(b, x, params):
     global _seen, _early_seen
+    if combine is None or write is None:
+        return None
     if (x.ndim!=4 or x.shape[0]!=1 or x.shape[2:]!=(3,3072) or not x.is_cuda or
         x.dtype!=torch.float32 or not x.is_contiguous() or params.get('prefill')
         or params.get('backend') is not None or params.get('export_state_layers')
