@@ -333,8 +333,7 @@ def test_block_sparse_mlp_router_lora():
     layer.bc = SimpleNamespace(run_bszN_routed = lambda *args: routed_bc_called.append(args))
     layer.bc_sh_exp = False
     layer.bc_routable = True
-    layer.cpu_offload = False
-    layer.cpu_split_first = None
+    layer._cpu_init_state()
     layer.tp_reduce = False
     layer._split_perm = perm
     layer._lora_epoch = -1

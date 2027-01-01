@@ -26,12 +26,28 @@ def test_budget_counts_outstanding_slabs():
 @pytest.mark.nogpu
 def test_allocation_failure_disables_pinning(monkeypatch):
     pool = recurrent.HostPool(1)
-    def fail(*args, **kwargs):
-        raise RuntimeError("no pinned RAM")
-    monkeypatch.setattr(torch, "empty", fail)
+    empty = torch.empty
+
+    def fail_pinned(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            raise RuntimeError("no pinned RAM")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_pinned)
     with pytest.warns(UserWarning, match = "no pinned RAM"):
         out = pool.take((128,), torch.float32, pin = True)
     assert not out.is_pinned() and not pool.slab_bytes
+    assert out.device.type == "cpu" and out.count_nonzero().item() == 0
+
+
+@pytest.mark.nogpu
+def test_pageable_buffers_ignore_default_device():
+    pool = recurrent.HostPool(0)
+    with torch.device("meta"):
+        buf = pool.take((8, 32), torch.float16)
+        zero = pool.take((0,), torch.float32)
+    assert buf.device.type == "cpu" and buf.count_nonzero().item() == 0
+    assert zero.device.type == "cpu" and zero.numel() == 0
 
 
 @pytest.mark.parametrize("budget", [0, 1])
