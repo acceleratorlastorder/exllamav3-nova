@@ -26,8 +26,8 @@ return to the previous preset, start a fresh process with `--adaptive-3090`.
   assignments. The cutoffs rise to 10, 12 and 16 at 1,536, 3,072 and 6,144
   rows respectively. The CPU handles the remaining experts. The thresholds
   were tuned with a Ryzen 5950X and a PCIe 4.0 x16 link.
-* The router projects prompts in FP32 and uses the existing FP32-output
-  GEMV for one row. One warp ranks 512 biased logits and normalizes the
+* The router uses the fixed-order FP32-output GEMV for up to 32 rows
+  and FP32 matrix multiplication for longer prompts. One warp ranks 512 biased logits and normalizes the
   ten unbiased sigmoid scores. Exact ties favor the lower router index.
   The ragged scatter kernel applies the routing weights to
   FP32 expert outputs and accumulates directly into the destination.

@@ -2,7 +2,7 @@
 
 Nova is a source fork of [ExLlamaV3 v1.7.6](https://github.com/turboderp-org/exllamav3/tree/v1.7.6) for single-GPU NemoChonk inference. The upstream license and history are retained. The reference hardware is an RTX 3090 with CPU expert offload. The additional kernels target SM86 and are optional.
 
-[Release validation](VALIDATION.md) · [Changes and results](DEVELOPMENT.md) · [Measured results and roadmap](ROADMAP.md) · [Original license](../LICENSE)
+[Upstream integration](UPSTREAM.md) · [Flash on the RTX 3090](FLASH.md) · [Release validation](VALIDATION.md) · [Changes and results](DEVELOPMENT.md) · [Measured results and roadmap](ROADMAP.md) · [Original license](../LICENSE)
 
 Python retains the upstream version so that the matching 1.7.6 native extension can load. Use `git describe --tags --always` to identify the Nova revision. Rebuild the native extension from this checkout to use the fixed Split-K summation order.
 
