@@ -220,8 +220,9 @@ def test_qsa_sysmem_skips_whole_window_dequant(device):
         layer_gpu.free()
 
 
+@pytest.mark.parametrize("timings", [None, (1.0, 2.0), (2.0, 1.0)], ids = ["measured", "first", "second"])
 @torch.inference_mode()
-def test_pick_fastest_config_caching_limit_and_capture(device):
+def test_pick_fastest_config_caching_limit_and_capture(device, monkeypatch, timings):
     """Cleanup 2 regression: pick_fastest_config selects the fastest fitting candidate, caches
     the winner, raises NoFittingConfig under tight smem limits, and skips timing during capture."""
     a = torch.randn((512, 512), dtype = torch.half, device = device)
@@ -241,17 +242,29 @@ def test_pick_fastest_config_caching_limit_and_capture(device):
             torch.mm(a, b, out = out)
 
     key = ("test_fastest", id(a))
-    # Candidate (12, 1024) is slow, (1, 2048) is fast, (1, 10**9) overflows smem
+    # GPU scheduling can change the order of two short samples. Check the
+    # measured minimum and exercise both possible winners deterministically.
+    elapsed_time = torch.cuda.Event.elapsed_time
+    samples = []
+
+    def observe(start, end):
+        ms = elapsed_time(start, end) if timings is None else timings[len(samples)]
+        samples.append(ms)
+        return ms
+
     cands = [(12, 1024), (1, 2048), (1, 10**9)]
     try:
-        picked = smem.pick_fastest_config(device, "test_pick_fastest", key, cands, probe, bench)
-        assert picked == (1, 2048)
-        assert len(probe_calls) == 3
-        assert len(bench_calls) == 2 * 3  # 1 warmup + 2 timed for the 2 fitting candidates
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "elapsed_time", observe)
+            picked = smem.pick_fastest_config(device, "test_pick_fastest", key, cands, probe, bench)
+        assert len(samples) == 2
+        assert picked == cands[samples.index(min(samples))]
+        assert probe_calls == cands
+        assert bench_calls == [cands[0]] * 3 + [cands[1]] * 3
 
         # Second call hits cache with zero probe/bench calls
         picked2 = smem.pick_fastest_config(device, "test_pick_fastest", key, cands, probe, bench)
-        assert picked2 == (1, 2048)
+        assert picked2 == picked
         assert len(probe_calls) == 3
         assert len(bench_calls) == 6
 
