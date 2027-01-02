@@ -33,12 +33,13 @@ runtime compiler migration and its dependent paged-attention kernels are outside
 ## Running on Windows
 
 Use the [Turbo setup and memory budget](FLASH.md) from an active CUDA
-environment. From this checkout's root, run
+environment. From the checkout root, set `$model` to your Flash checkpoint directory.
 
 ```powershell
+$model = 'C:\path\to\flash-exl3'
 $env:PYTHONPATH = "$PWD;$env:PYTHONPATH"
 python nova/build.py --check
-python -m nova.checks.check_flash "F:\AI\NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw" --turbo-3090 --benchmark
+python -m nova.checks.check_flash "$model" --turbo-3090 --benchmark
 ```
 
 The helper build includes `ds3.dll` on Windows and `ds3.so` on Linux.
